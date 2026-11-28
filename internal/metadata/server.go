@@ -366,7 +366,14 @@ func (s *Server) handleSetupPush(w http.ResponseWriter, r *http.Request) {
 
 // handleTaskPush accepts a Task, optionally followed by its bound Workspace. It
 // replies 202 when it accepts the Task, 200 when it already has, and 409 when
-// the runner holds another task.
+// the runner holds an unrelated task.
+//
+// When a forked actor resumes from a snapshot of its parent task, the restored
+// runner still holds the parent in pushedTask. A direct forked child
+// (spec.parent_task == pushedTask.metadata.name in the same atespace) replaces
+// pushedTask, resets readiness/failure state, and is delivered on Pushes so the
+// runner stops the parent command and executes the forked task on the
+// snapshotted filesystem.
 func (s *Server) handleTaskPush(w http.ResponseWriter, r *http.Request) {
 	var task v1alpha1.Task
 	var ws v1alpha1.Workspace
@@ -384,6 +391,20 @@ func (s *Server) handleTaskPush(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case s.pushedTask != nil && sameObject(s.pushedTask.GetMetadata(), task.GetMetadata()):
 		w.WriteHeader(http.StatusOK)
+	case s.pushedTask != nil && isForkedChild(s.pushedTask, &task):
+		s.pushedTask = &task
+		s.workspaceCheckReady = false
+		s.setupFailure = ""
+		select {
+		case s.pushes <- push:
+		default:
+			select {
+			case <-s.pushes:
+			default:
+			}
+			s.pushes <- push
+		}
+		w.WriteHeader(http.StatusAccepted)
 	case s.pushedTask != nil:
 		http.Error(w, "runner is running another task", http.StatusConflict)
 	default:
@@ -391,6 +412,18 @@ func (s *Server) handleTaskPush(w http.ResponseWriter, r *http.Request) {
 		s.pushes <- push
 		w.WriteHeader(http.StatusAccepted)
 	}
+}
+
+// isForkedChild reports whether child is a direct forked descendant of parent
+// (same atespace, different task name, spec.parent_task == parent.metadata.name).
+func isForkedChild(parent, child *v1alpha1.Task) bool {
+	parentName := parent.GetMetadata().GetName()
+	if parentName == "" {
+		return false
+	}
+	return child.GetSpec().GetParentTask() == parentName &&
+		child.GetMetadata().GetAtespace() == parent.GetMetadata().GetAtespace() &&
+		child.GetMetadata().GetName() != parentName
 }
 
 // maxPushBytes caps the size of a push body.

@@ -193,6 +193,20 @@ func runPushed(ctx context.Context, cfg Config, port, metadataPort int) error {
 	drop := cfg.DropPrivileges == nil || *cfg.DropPrivileges
 	drop = drop && os.Geteuid() == 0
 
+	var (
+		taskCancel context.CancelFunc
+		taskDone   chan struct{}
+	)
+	stopActiveTask := func() {
+		if taskCancel != nil {
+			taskCancel()
+			<-taskDone
+			taskCancel = nil
+			taskDone = nil
+		}
+	}
+	defer stopActiveTask()
+
 	for {
 		var push metadata.Push
 		select {
@@ -210,26 +224,37 @@ func runPushed(ctx context.Context, cfg Config, port, metadataPort int) error {
 			metaServer.SetWorkspaceCheckReady(true)
 			continue
 		}
+		// When a forked child task arrives on a runner restored from its
+		// parent's snapshot, cleanly cancel and wait for the parent task's
+		// command to exit before launching the child on the same filesystem.
+		stopActiveTask()
+		metaServer.SetWorkspaceCheckReady(false)
+
 		slog.Info("running pushed task", "task", push.Task.GetMetadata().GetName())
 		if cfg.PrepareTask != nil {
 			t, err := cfg.PrepareTask(push.Task, push.Workspace)
 			if err != nil {
 				slog.Error("preparing pushed task failed", "error", err)
 				metaServer.SetSetupFailed(fmt.Errorf("preparing task: %w", err))
-				<-ctx.Done()
-				return nil
+				continue
 			}
 			push.Task = t
 		}
 		metaServer.UpdateState(push.Task, push.Workspace)
 		pushed := cfg
 		pushed.DropPrivileges = &drop
-		if err := runTask(ctx, pushed, metaServer, push.Task, push.Workspace, true); err != nil {
-			slog.Error("task failed to start", "error", err)
-			metaServer.SetSetupFailed(err)
-			<-ctx.Done()
-		}
-		return nil
+
+		tCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		taskCancel = cancel
+		taskDone = done
+		go func(runCtx context.Context, p metadata.Push, c Config) {
+			defer close(done)
+			if err := runTask(runCtx, c, metaServer, p.Task, p.Workspace, true); err != nil {
+				slog.Error("task failed to start", "error", err)
+				metaServer.SetSetupFailed(err)
+			}
+		}(tCtx, push, pushed)
 	}
 }
 
@@ -241,11 +266,15 @@ func runTask(ctx context.Context, cfg Config, metaServer *metadata.Server, task 
 	drop := pushed && cfg.DropPrivileges != nil && *cfg.DropPrivileges
 	metadataURL := metaServer.MetadataURL()
 	_ = os.Setenv("AX_METADATA_URL", metadataURL)
-	if sid := task.GetSpec().GetSessionId(); sid != "" {
-		_ = os.Setenv(SessionIDEnv, sid)
-	}
 	for _, e := range task.GetSpec().GetEnv() {
 		_ = os.Setenv(e.GetName(), e.GetValue())
+	}
+	// Apply authoritative AX_SESSION_ID AFTER spec.env so tasks cannot spoof
+	// AX_SESSION_ID in the runner process or ax ssh guest sessions (#791).
+	if sid := task.GetSpec().GetSessionId(); sid != "" {
+		_ = os.Setenv(SessionIDEnv, sid)
+	} else {
+		_ = os.Unsetenv(SessionIDEnv)
 	}
 
 	if err := setupWorkspace(ctx, ws, wsPath, drop); err != nil {

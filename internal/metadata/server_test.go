@@ -348,6 +348,37 @@ func TestMetadataServer_Pushes(t *testing.T) {
 	if resp.StatusCode != http.StatusInternalServerError || !strings.Contains(string(body), "git clone failed") {
 		t.Fatalf("readyz?check=workspace after failure = %d %q, want 500 with the reason", resp.StatusCode, body)
 	}
+
+	// Forked child task (spec.parentTask == current pushedTask name, same atespace)
+	// MUST be accepted (202), reset workspaceCheckReady/setupFailure, and deliver
+	// the child push, while an unrelated task still receives 409.
+	unrelatedYAML := "metadata: {atespace: default, name: unrelated, uid: u9}\nspec: {parentTask: someone-else}\n"
+	if code := post(v1alpha1.RunnerTaskPath, unrelatedYAML); code != http.StatusConflict {
+		t.Fatalf("unrelated task push: got %d, want 409", code)
+	}
+	childYAML := "metadata: {atespace: default, name: t1-fork, uid: u3}\nspec: {parentTask: t1}\n"
+	if code := post(v1alpha1.RunnerTaskPath, childYAML); code != http.StatusAccepted {
+		t.Fatalf("forked child task push: got %d, want 202", code)
+	}
+	if p := recv(); p.Task.GetMetadata().GetName() != "t1-fork" || p.Task.GetSpec().GetParentTask() != "t1" {
+		t.Fatalf("forked child push delivered %+v", p)
+	}
+	// Readiness/failure state must be reset to 503 pending for the new forked task.
+	resp, err = http.Get(base + "/readyz?check=workspace")
+	if err != nil {
+		t.Fatalf("readyz after fork push: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("readyz?check=workspace after fork push = %d, want 503", resp.StatusCode)
+	}
+	// Repeated push of the forked child returns 200; unrelated task returns 409.
+	if code := post(v1alpha1.RunnerTaskPath, childYAML); code != http.StatusOK {
+		t.Fatalf("repeated forked child push: got %d, want 200", code)
+	}
+	if code := post(v1alpha1.RunnerTaskPath, taskYAML); code != http.StatusConflict {
+		t.Fatalf("pushing old parent after fork: got %d, want 409", code)
+	}
 }
 
 func TestMetadataServer_PushesOffByDefault(t *testing.T) {
