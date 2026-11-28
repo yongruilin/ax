@@ -59,20 +59,24 @@ type parsedRule struct {
 }
 
 // ValidateSubset verifies that child is a monotonic subset of ceiling under
-// Agent Substrate's exact egress precedence semantics:
+// Agent Substrate v1.0.0's exact egress admission and runtime evaluation
+// semantics:
 //
 //   - An empty child rule list (zero egress) is always permitted.
-//   - Unknown EgressRule / HttpRuleEffects / CredentialHeader fields fail closed.
-//   - Substrate's admission tie check is enforced on both policies (no two rules
-//     may tie on the same hostname pattern and port/all-ports across protocols).
-//   - For every concrete (hostname, port) matched by child, the winning rule in
-//     ceiling MUST exist, MUST have the exact same protocol kind, and MUST
-//     authorize every replace_headers entry of the winning child rule (matching
-//     header name, prefix, credential_uri, or subsetted actor_jwt audiences and
-//     non-increasing expiration_seconds).
-//   - Exact-hostname and explicit-port carve-outs in ceiling are preserved: a
-//     wildcard or all-ports child rule cannot strip a more-specific parent
-//     carve-out (for example, omitting a no-credential exact host rule).
+//   - Unknown EgressRule / Ports / AllPorts / HttpRuleEffects / CredentialHeader
+//     fields and empty non-nil Ports fail closed.
+//   - Substrate's cross-protocol admission tie check is enforced on both policies
+//     (no two rules may tie on the same hostname pattern and port/all-ports).
+//   - Runtime monotonicity is verified independently across Substrate's three
+//     separate evaluation planes so a rule on one plane (e.g. cleartext http)
+//     can never shadow a carve-out on another plane (e.g. decrypted https):
+//     1. Cleartext HTTP plane (http rules only).
+//     2. TLS SNI plane (https + tlsPassthrough rules together: protocol mode
+//     must match).
+//     3. Decrypted HTTPS plane (https rules only: destinations and
+//     replace_headers effects must be a subset).
+//   - Exact-hostname and explicit-port carve-outs in ceiling are preserved on
+//     every plane.
 func ValidateSubset(ceiling, child []*ateapipb.EgressRule) error {
 	if len(child) == 0 {
 		return nil
@@ -90,13 +94,68 @@ func ValidateSubset(ceiling, child []*ateapipb.EgressRule) error {
 		return err
 	}
 
-	// Fast path: identical validated rule lists are trivially a subset.
+	// Fast path: identical validated rule lists are trivially a subset on all
+	// evaluation planes.
 	if rulesEqual(ceiling, child) {
 		return nil
 	}
 
+	// Plane 1: Cleartext HTTP (EvaluateRequest decrypted=false -> http only).
+	if err := validatePlaneSubset(
+		filterRules(parsedCeiling, kindHTTP),
+		filterRules(parsedChild, kindHTTP),
+		true,
+	); err != nil {
+		return err
+	}
+
+	// Plane 2: TLS SNI (SNIRules -> https + tlsPassthrough together; protocol
+	// mode must match so MITM https cannot be downgraded to tlsPassthrough or
+	// vice versa, and SNI carve-outs cannot be stripped).
+	if err := validatePlaneSubset(
+		filterRules(parsedCeiling, kindHTTPS, kindTLSPassthrough),
+		filterRules(parsedChild, kindHTTPS, kindTLSPassthrough),
+		false,
+	); err != nil {
+		return err
+	}
+
+	// Plane 3: Decrypted HTTPS (EvaluateRequest decrypted=true -> https only;
+	// catches authority-level destinations and replace_headers carve-outs
+	// independently of http and tlsPassthrough rules).
+	return validatePlaneSubset(
+		filterRules(parsedCeiling, kindHTTPS),
+		filterRules(parsedChild, kindHTTPS),
+		true,
+	)
+}
+
+func filterRules(rules []parsedRule, kinds ...ruleKind) []parsedRule {
+	var out []parsedRule
+	for _, r := range rules {
+		if slices.Contains(kinds, r.kind) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func validatePlaneSubset(ceiling, child []parsedRule, checkEffects bool) error {
+	if len(child) == 0 {
+		return nil
+	}
+	if len(ceiling) == 0 {
+		r := child[0]
+		host := r.patterns[0].raw
+		port := "all"
+		if !r.allPorts {
+			port = fmt.Sprintf("%d", sortedPortsList(r.ports)[0])
+		}
+		return fmt.Errorf("host %q port %s (%s) is not allowed by ceiling gateway", host, port, r.kind)
+	}
+
 	// Collect all exact hosts, wildcard base domains, and explicit ports across
-	// both policies to build a complete finite witness set over all destination
+	// this plane to build a complete finite witness set over all destination
 	// equivalence classes.
 	exactHosts := make(map[string]struct{})
 	wildcardDomains := make(map[string]struct{})
@@ -117,13 +176,13 @@ func ValidateSubset(ceiling, child []*ateapipb.EgressRule) error {
 			}
 		}
 	}
-	collect(parsedCeiling)
-	collect(parsedChild)
+	collect(ceiling)
+	collect(child)
 
 	freshLabel := pickFreshLabel(exactHosts, wildcardDomains)
+	freshStarHost := pickFreshStarHost(exactHosts, wildcardDomains, freshLabel)
 	freshPort := pickFreshPort(explicitPorts)
 
-	// Sorted deterministic iteration for reproducible error messages.
 	sortedExact := sortedKeys(exactHosts)
 	sortedDomains := sortedKeys(wildcardDomains)
 	sortedPorts := sortedPortsList(explicitPorts)
@@ -134,8 +193,8 @@ func ValidateSubset(ceiling, child []*ateapipb.EgressRule) error {
 	}
 	checked := make(map[dest]struct{})
 
-	for _, cr := range parsedChild {
-		hosts := witnessHosts(cr.patterns, sortedExact, sortedDomains, freshLabel)
+	for _, cr := range child {
+		hosts := witnessHosts(cr.patterns, sortedExact, sortedDomains, freshLabel, freshStarHost)
 		ports := witnessPorts(cr, sortedPorts, freshPort)
 		for _, h := range hosts {
 			for _, p := range ports {
@@ -145,27 +204,29 @@ func ValidateSubset(ceiling, child []*ateapipb.EgressRule) error {
 				}
 				checked[d] = struct{}{}
 
-				cWin, err := decideRule(parsedChild, h, p)
+				cWin, err := decideRule(child, h, p)
 				if err != nil {
-					return fmt.Errorf("child gateway ambiguous for %s:%s: %w", formatHost(h, freshLabel), formatPort(p, freshPort), err)
+					return fmt.Errorf("child gateway ambiguous for %s:%s: %w", formatHost(h, freshLabel, freshStarHost), formatPort(p, freshPort), err)
 				}
 				if cWin == nil {
 					continue
 				}
-				pWin, err := decideRule(parsedCeiling, h, p)
+				pWin, err := decideRule(ceiling, h, p)
 				if err != nil {
-					return fmt.Errorf("ceiling gateway ambiguous for %s:%s: %w", formatHost(h, freshLabel), formatPort(p, freshPort), err)
+					return fmt.Errorf("ceiling gateway ambiguous for %s:%s: %w", formatHost(h, freshLabel, freshStarHost), formatPort(p, freshPort), err)
 				}
 				if pWin == nil {
 					return fmt.Errorf("host %q port %s (%s) is not allowed by ceiling gateway",
-						formatHost(h, freshLabel), formatPort(p, freshPort), cWin.kind)
+						formatHost(h, freshLabel, freshStarHost), formatPort(p, freshPort), cWin.kind)
 				}
 				if cWin.kind != pWin.kind {
 					return fmt.Errorf("host %q port %s: protocol %q does not match ceiling protocol %q",
-						formatHost(h, freshLabel), formatPort(p, freshPort), cWin.kind, pWin.kind)
+						formatHost(h, freshLabel, freshStarHost), formatPort(p, freshPort), cWin.kind, pWin.kind)
 				}
-				if err := validateEffectsSubset(pWin.headers, cWin.headers, formatHost(h, freshLabel), formatPort(p, freshPort)); err != nil {
-					return err
+				if checkEffects {
+					if err := validateEffectsSubset(pWin.headers, cWin.headers, formatHost(h, freshLabel, freshStarHost), formatPort(p, freshPort)); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -329,18 +390,7 @@ func parseHostPattern(h string) (hostPattern, error) {
 }
 
 func parsePorts(kind ruleKind, p *ateapipb.Ports) (all bool, nums map[int32]struct{}, err error) {
-	if p != nil && len(p.ProtoReflect().GetUnknown()) > 0 {
-		return false, nil, errors.New("ports: unsupported unknown field")
-	}
-	hasAll := p.GetAll() != nil
-	numbers := p.GetNumbers()
-	if hasAll && len(numbers) > 0 {
-		return false, nil, errors.New("ports: cannot set both all and numbers")
-	}
-	if hasAll {
-		return true, nil, nil
-	}
-	if len(numbers) == 0 {
+	if p == nil {
 		switch kind {
 		case kindHTTP:
 			return false, map[int32]struct{}{80: {}}, nil
@@ -349,6 +399,23 @@ func parsePorts(kind ruleKind, p *ateapipb.Ports) (all bool, nums map[int32]stru
 		default:
 			return false, nil, errors.New("ports: required for tlsPassthrough")
 		}
+	}
+	if len(p.ProtoReflect().GetUnknown()) > 0 {
+		return false, nil, errors.New("ports: unsupported unknown field")
+	}
+	hasAll := p.GetAll() != nil
+	if hasAll && len(p.GetAll().ProtoReflect().GetUnknown()) > 0 {
+		return false, nil, errors.New("ports.all: unsupported unknown field")
+	}
+	numbers := p.GetNumbers()
+	if hasAll && len(numbers) > 0 {
+		return false, nil, errors.New("ports: cannot set both all and numbers")
+	}
+	if hasAll {
+		return true, nil, nil
+	}
+	if len(numbers) == 0 {
+		return false, nil, errors.New("ports: must set either all or at least one port number")
 	}
 	nums = make(map[int32]struct{}, len(numbers))
 	for _, n := range numbers {
@@ -519,9 +586,6 @@ func validateEffectsSubset(ceiling, child map[string]*ateapipb.CredentialHeader,
 func pickFreshLabel(exactHosts, wildcardDomains map[string]struct{}) string {
 	for i := 0; ; i++ {
 		cand := fmt.Sprintf("ax-wild-%d", i)
-		if _, clash := exactHosts[cand+".invalid"]; clash {
-			continue
-		}
 		clashed := false
 		for d := range wildcardDomains {
 			if _, ok := exactHosts[cand+"."+d]; ok {
@@ -535,6 +599,23 @@ func pickFreshLabel(exactHosts, wildcardDomains map[string]struct{}) string {
 	}
 }
 
+// pickFreshStarHost selects a multi-label sentinel hostname guaranteed not to
+// collide with any exact host in exactHosts nor match any single-label wildcard
+// "*.<suffix>" in wildcardDomains.
+func pickFreshStarHost(exactHosts, wildcardDomains map[string]struct{}, freshLabel string) string {
+	for i := 0; ; i++ {
+		suffix := fmt.Sprintf("ax-star-%d.invalid", i)
+		if _, clash := wildcardDomains[suffix]; clash {
+			continue
+		}
+		host := freshLabel + "." + suffix
+		if _, clash := exactHosts[host]; clash {
+			continue
+		}
+		return host
+	}
+}
+
 func pickFreshPort(explicitPorts map[int32]struct{}) int32 {
 	for p := int32(1); p <= 65535; p++ {
 		if _, used := explicitPorts[p]; !used {
@@ -544,7 +625,7 @@ func pickFreshPort(explicitPorts map[int32]struct{}) int32 {
 	return 0
 }
 
-func witnessHosts(patterns []hostPattern, exactHosts, wildcardDomains []string, freshLabel string) []string {
+func witnessHosts(patterns []hostPattern, exactHosts, wildcardDomains []string, freshLabel, freshStarHost string) []string {
 	var out []string
 	seen := make(map[string]struct{})
 	add := func(h string) {
@@ -565,7 +646,7 @@ func witnessHosts(patterns []hostPattern, exactHosts, wildcardDomains []string, 
 				}
 			}
 		case patternStar:
-			add(freshLabel + ".invalid")
+			add(freshStarHost)
 			for _, eh := range exactHosts {
 				add(eh)
 			}
@@ -594,8 +675,8 @@ func witnessPorts(r parsedRule, explicitPorts []int32, freshPort int32) []int32 
 	return out
 }
 
-func formatHost(h, freshLabel string) string {
-	if h == freshLabel+".invalid" {
+func formatHost(h, freshLabel, freshStarHost string) string {
+	if h == freshStarHost {
 		return "*"
 	}
 	prefix := freshLabel + "."

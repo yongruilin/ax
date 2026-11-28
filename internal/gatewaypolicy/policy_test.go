@@ -91,6 +91,11 @@ func TestValidateSubset(t *testing.T) {
 	unknownRule.ProtoReflect().SetUnknown(protowire.AppendTag(nil, 99, protowire.VarintType))
 	unknownRule.ProtoReflect().SetUnknown(protowire.AppendVarint(unknownRule.ProtoReflect().GetUnknown(), 1))
 
+	unknownAllPorts := &ateapipb.AllPorts{}
+	unknownAllPorts.ProtoReflect().SetUnknown(protowire.AppendTag(nil, 99, protowire.VarintType))
+	unknownAllPorts.ProtoReflect().SetUnknown(protowire.AppendVarint(unknownAllPorts.ProtoReflect().GetUnknown(), 1))
+	port80 := &ateapipb.Ports{Numbers: []int32{80}}
+
 	tests := []struct {
 		name    string
 		ceiling []*ateapipb.EgressRule
@@ -200,7 +205,42 @@ func TestValidateSubset(t *testing.T) {
 			name:    "protocol mismatch http vs https on port 80 rejected",
 			ceiling: []*ateapipb.EgressRule{httpRule([]string{"api.example.com"}, nil)},
 			child:   []*ateapipb.EgressRule{httpsRule([]string{"api.example.com"}, &ateapipb.Ports{Numbers: []int32{80}})},
-			wantErr: `protocol "https" does not match ceiling protocol "http"`,
+			wantErr: `host "api.example.com" port 80 (https) is not allowed`,
+		},
+		{
+			name: "CRITICAL (#62 P0-1): cross-protocol http rule cannot shadow https no-cred carve-out",
+			ceiling: []*ateapipb.EgressRule{
+				httpsRule([]string{"*.example.com"}, port80, authA),
+				httpsRule([]string{"evil.example.com"}, allPorts), // HTTPS carve-out: NO cred
+				httpRule([]string{"evil.example.com"}, port80),    // HTTP rule on same host:80
+			},
+			child: []*ateapipb.EgressRule{
+				httpsRule([]string{"*.example.com"}, port80, authA), // omitted HTTPS carve-out!
+				httpRule([]string{"evil.example.com"}, port80),
+			},
+			wantErr: `host "evil.example.com" port 80: header "Authorization" is not permitted`,
+		},
+		{
+			name: "CRITICAL (#62 P0-2): star child rejected against *.invalid ceiling",
+			ceiling: []*ateapipb.EgressRule{
+				httpsRule([]string{"*.invalid"}, nil),
+			},
+			child: []*ateapipb.EgressRule{
+				httpsRule([]string{"*"}, nil),
+			},
+			wantErr: `host "*" port 443 (https) is not allowed`,
+		},
+		{
+			name:    "#62 P2-4: non-nil empty Ports rejected",
+			ceiling: []*ateapipb.EgressRule{httpsRule([]string{"api.example.com"}, nil)},
+			child:   []*ateapipb.EgressRule{httpsRule([]string{"api.example.com"}, &ateapipb.Ports{})},
+			wantErr: "ports: must set either all or at least one port number",
+		},
+		{
+			name:    "#62 P2-4: unknown field on Ports.All fails closed",
+			ceiling: []*ateapipb.EgressRule{httpsRule([]string{"api.example.com"}, allPorts)},
+			child:   []*ateapipb.EgressRule{httpsRule([]string{"api.example.com"}, &ateapipb.Ports{All: unknownAllPorts})},
+			wantErr: "ports.all: unsupported unknown field",
 		},
 		{
 			name:    "different credential_uri rejected",
