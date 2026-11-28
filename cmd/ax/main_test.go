@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/google/ax/internal/controller"
+	"github.com/google/ax/internal/lock"
 	"github.com/google/ax/internal/server"
 	"github.com/google/ax/internal/store"
 	"github.com/google/ax/internal/store/memory"
@@ -44,7 +45,7 @@ func TestApplyAtespace(t *testing.T) {
 	if output, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
 		t.Fatalf("building CLI: %v\n%s", err, output)
 	}
-	for _, kind := range []string{"Task", "Workspace", "Gateway", "Model"} {
+	for _, kind := range []string{"Task", "Workspace", "Gateway", "Model", "Agent"} {
 		for _, tc := range []struct {
 			name             string
 			manifestAtespace string
@@ -65,7 +66,12 @@ func TestApplyAtespace(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				srv := server.NewServer(s, newTestTaskManager(substratetest.NewServer(t))).GRPCServer()
+				sub := substratetest.NewServer(t)
+				locker := lock.NewMemoryLocker()
+				srv := server.NewServer(s, newTestTaskManager(sub), server.Options{
+					Locker:       locker,
+					AgentManager: controller.NewAgentManager(sub.Client(), locker),
+				}).GRPCServer()
 				t.Cleanup(srv.Stop)
 				go func() { _ = srv.Serve(listener) }()
 
@@ -96,11 +102,11 @@ func TestApplyAtespace(t *testing.T) {
 					if err != nil || string(output) != wantOutput {
 						t.Fatalf("expected %q, got %v\n%s", wantOutput, err, output)
 					}
-					// Tasks are immutable; other resources remain unchanged on reapply.
+					// Tasks and Agents are immutable; other resources remain unchanged on reapply.
 					output, err = exec.CommandContext(ctx, binary, args...).CombinedOutput()
-					if kind == "Task" {
+					if kind == "Task" || kind == "Agent" {
 						var exitErr *exec.ExitError
-						wantErr := fmt.Sprintf("code = FailedPrecondition desc = task %s/example already exists and is immutable", tc.wantAtespace)
+						wantErr := fmt.Sprintf("Precondition failed (applying document 1): %s %s/example already exists and is immutable", strings.ToLower(kind), tc.wantAtespace)
 						if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 || !strings.Contains(string(output), wantErr) {
 							t.Fatalf("expected exit 1 with %q on reapply, got %v\n%s", wantErr, err, output)
 						}
@@ -127,6 +133,9 @@ func TestApplyAtespace(t *testing.T) {
 						meta, getErr = resource.GetMetadata(), err
 					case "Model":
 						resource, err := s.GetModel(ctx, atespace, "example")
+						meta, getErr = resource.GetMetadata(), err
+					case "Agent":
+						resource, err := s.GetAgent(ctx, atespace, "example")
 						meta, getErr = resource.GetMetadata(), err
 					}
 					if atespace == tc.wantAtespace {

@@ -131,6 +131,80 @@ func main() {
 			}
 			return
 		}
+	case "run":
+		flags, err := parseRunArgs(cleanArgs)
+		if flags.help || err != nil {
+			fmt.Println(runUsage)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		}
+		if flags.dryRun && !strings.EqualFold(flags.gateway, "agent") {
+			if err := runTaskRun("", atespace, cleanArgs); err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %s\n", formatCLIError(err))
+				os.Exit(1)
+			}
+			return
+		}
+	case "fork":
+		if flags, err := parseForkArgs(cleanArgs); flags.help || err != nil {
+			fmt.Println(forkUsage)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		}
+	case "verify":
+		if flags, err := parseVerifyArgs(cleanArgs); flags.help || err != nil {
+			fmt.Println(verifyUsage)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		}
+	case "get":
+		if handled, err := checkGetHelp(cleanArgs); handled || err != nil {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		}
+	case "describe":
+		if len(cleanArgs) > 0 && (cleanArgs[0] == "-h" || cleanArgs[0] == "--help") {
+			fmt.Println(agentHelpUsage)
+			return
+		}
+		if len(cleanArgs) >= 2 && (cleanArgs[1] == "-h" || cleanArgs[1] == "--help") {
+			if cleanArgs[0] == "task" || cleanArgs[0] == "tasks" {
+				fmt.Println(getTasksUsage)
+			} else {
+				fmt.Println(agentHelpUsage)
+			}
+			return
+		}
+	case "delete":
+		if flags, err := parseDeleteArgs(cleanArgs); flags.help || err != nil {
+			fmt.Println(deleteUsage)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		}
+	case "suspend", "resume":
+		if len(cleanArgs) > 0 && (cleanArgs[0] == "-h" || cleanArgs[0] == "--help") {
+			fmt.Println(agentHelpUsage)
+			return
+		}
+		if len(cleanArgs) >= 2 && (cleanArgs[0] == "agent" || cleanArgs[0] == "agents") && (cleanArgs[1] == "-h" || cleanArgs[1] == "--help") {
+			fmt.Println(agentHelpUsage)
+			return
+		}
 	}
 
 	activeTrace = startCommandTrace(cmd, opts.trace, os.Stderr)
@@ -157,6 +231,12 @@ func main() {
 			atespaceFlag = &atespace
 		}
 		err = runApply(serverURL, atespaceFlag, cleanArgs)
+	case "run":
+		err = runTaskRun(serverURL, atespace, cleanArgs)
+	case "fork":
+		err = runFork(serverURL, atespace, cleanArgs)
+	case "verify":
+		err = runVerify(serverURL, atespace, cleanArgs)
 	case "get":
 		err = runGet(serverURL, atespace, cleanArgs)
 	case "describe":
@@ -258,8 +338,13 @@ Usage:
   ax [command] [flags]
 
 Available Commands:
-  apply -f <file>         Apply resources (tasks, workspaces, gateways, models) from a file or stdin
-  get tasks               List tasks
+  apply -f <file>         Apply resources (agents, tasks, workspaces, gateways, models) from a file or stdin
+  run [name] [flags] [-- cmd] Create and resume a task in one step (--agent, --gateway=agent, --dry-run)
+  fork task <src> <name>  Snapshot a task and fork a child task (--gateway none, --resume)
+  verify task <name> -- <cmd> Fork a zero-egress clean-room verification task from a snapshot
+  get agents              List agents
+  get agent <name>        Get a specific agent
+  get tasks               List tasks (--agent, --parent, --session, -l, --tree)
   get task <name>         Get a specific task
   get workspaces          List workspaces
   get workspace <name>    Get a specific workspace
@@ -267,16 +352,19 @@ Available Commands:
   get gateway <name>      Get a specific gateway
   get models              List models
   get model <name>        Get a specific model
+  describe agent <name>   Show detailed information about an agent
   describe task <name>    Show detailed information about a task
   describe workspace <name> Show detailed information about a workspace
   describe gateway <name> Show detailed information about a gateway
   describe model <name>   Show detailed information about a model
   ssh <task-name> [-- cmd] Run a command or shell inside the running task container
                           (Ctrl-C is forwarded; press it twice quickly, or Ctrl-\, to exit locally)
-  suspend task <name>     Suspend execution of a task and checkpoint state
-  resume task <name>      Resume execution of a suspended task
+  suspend <agent|task> <name> Suspend execution and checkpoint state
+  resume <agent|task> <name>  Resume execution of a suspended agent or task
   promote task <name> --to <context> Promote a task to another cluster
-  delete task <name>      Delete a task
+  delete agent <name>     Delete an agent (cascades member tasks and orchestrator)
+  delete task <name>      Delete a task (--cascade for descendants)
+  delete tasks --session <id> Delete all tasks matching a session ID
   delete workspace <name> Delete a workspace
   delete gateway <name>   Delete a gateway
   delete model <name>     Delete a model
@@ -444,10 +532,27 @@ func applyDocument(ctx context.Context, client v1alpha1.AXClient, doc *yaml.Node
 		res, err := client.UpdateModel(ctx, &v1alpha1.UpdateModelRequest{Model: &m})
 		return head.Kind, res.GetMetadata().GetName(), outcome, err
 
+	case v1alpha1.KindAgent:
+		var agent v1alpha1.Agent
+		if err := doc.Decode(&agent); err != nil {
+			return "", "", "", err
+		}
+		if err := setApplyAtespace(agent.Metadata, atespace); err != nil {
+			return "", "", "", err
+		}
+		// CreateAgent may provision a sibling orchestrator actor.
+		createCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lifecycleRPCTimeout)
+		defer cancel()
+		res, err := client.CreateAgent(createCtx, &v1alpha1.CreateAgentRequest{Agent: &agent})
+		if err != nil {
+			return "", "", "", err
+		}
+		return head.Kind, res.GetMetadata().GetName(), "created", nil
+
 	case "":
 		return "", "", "", errors.New("missing kind")
 	default:
-		return "", "", "", fmt.Errorf("unsupported kind %q (expected Task, Workspace, Gateway, or Model)", head.Kind)
+		return "", "", "", fmt.Errorf("unsupported kind %q (expected Agent, Task, Workspace, Gateway, or Model)", head.Kind)
 	}
 }
 
@@ -497,29 +602,84 @@ func listAll[T any](list func(pageToken string) (page []T, nextPageToken string,
 	}
 }
 
+func checkGetHelp(args []string) (bool, error) {
+	if len(args) == 0 {
+		return false, nil
+	}
+	if args[0] == "-h" || args[0] == "--help" {
+		fmt.Println(getTasksUsage)
+		fmt.Println()
+		fmt.Println(agentHelpUsage)
+		return true, nil
+	}
+	resource := strings.ToLower(args[0])
+	switch resource {
+	case "task", "tasks":
+		flags, err := parseGetTasksArgs(args[1:])
+		if flags.help || err != nil {
+			fmt.Println(getTasksUsage)
+			return true, err
+		}
+	case "agent", "agents":
+		if len(args) >= 2 && (args[1] == "-h" || args[1] == "--help") {
+			fmt.Println(agentHelpUsage)
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func runGet(serverURL, atespace string, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("specify resource to get (e.g. 'ax get tasks' or 'ax get task <name>')")
+		return fmt.Errorf("specify resource to get (e.g. 'ax get agents', 'ax get tasks', or 'ax get task <name>')")
 	}
 
 	resource := strings.ToLower(args[0])
 
-	client, conn, err := getAXClient(serverURL)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
+	if resource == "task" || resource == "tasks" {
+		flags, err := parseGetTasksArgs(args[1:])
+		if err != nil {
+			return err
+		}
+		if flags.help {
+			fmt.Println(getTasksUsage)
+			return nil
+		}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
+		client, conn, err := getAXClient(serverURL)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
 
-	if (resource == "tasks" || resource == "task") && len(args) == 1 {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		if flags.name != "" {
+			task, err := client.GetTask(ctx, &v1alpha1.GetTaskRequest{Atespace: atespace, Name: flags.name})
+			if err != nil {
+				return fmt.Errorf("getting task %q: %w", flags.name, err)
+			}
+			return yaml.NewEncoder(os.Stdout).Encode(task)
+		}
+
 		tasks, err := listAll(func(pageToken string) ([]*v1alpha1.Task, string, error) {
-			resp, err := client.ListTasks(ctx, &v1alpha1.ListTasksRequest{Atespace: atespace, PageToken: pageToken})
+			resp, err := client.ListTasks(ctx, &v1alpha1.ListTasksRequest{
+				Atespace:      atespace,
+				PageToken:     pageToken,
+				Agent:         flags.agent,
+				ParentTask:    flags.parent,
+				SessionId:     flags.session,
+				LabelSelector: flags.labelSelector,
+			})
 			return resp.GetTasks(), resp.GetNextPageToken(), err
 		})
 		if err != nil {
 			return fmt.Errorf("listing tasks: %w", err)
+		}
+
+		if flags.tree {
+			return printTaskTree(os.Stdout, tasks, time.Now())
 		}
 
 		w := tabwriter.NewWriter(os.Stdout, 0, 8, 3, ' ', 0)
@@ -530,14 +690,41 @@ func runGet(serverURL, atespace string, args []string) error {
 		return w.Flush()
 	}
 
-	if (resource == "task" || resource == "tasks") && len(args) >= 2 {
-		name := args[1]
-		task, err := client.GetTask(ctx, &v1alpha1.GetTaskRequest{Atespace: atespace, Name: name})
+	client, conn, err := getAXClient(serverURL)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	if (resource == "agents" || resource == "agent") && len(args) == 1 {
+		agents, err := listAll(func(pageToken string) ([]*v1alpha1.Agent, string, error) {
+			resp, err := client.ListAgents(ctx, &v1alpha1.ListAgentsRequest{Atespace: atespace, PageToken: pageToken})
+			return resp.GetAgents(), resp.GetNextPageToken(), err
+		})
 		if err != nil {
-			return fmt.Errorf("getting task %q: %w", name, err)
+			return fmt.Errorf("listing agents: %w", err)
 		}
 
-		return yaml.NewEncoder(os.Stdout).Encode(task)
+		now := time.Now()
+		w := tabwriter.NewWriter(os.Stdout, 0, 8, 3, ' ', 0)
+		fmt.Fprintln(w, "NAME\tWORKSPACE\tGATEWAY\tORCHESTRATOR\tTASKS (ACTIVE/TOTAL)\tBUDGET\tAGE")
+		for _, a := range agents {
+			printAgentRow(w, a, now)
+		}
+		return w.Flush()
+	}
+
+	if (resource == "agent" || resource == "agents") && len(args) >= 2 {
+		name := args[1]
+		agent, err := client.GetAgent(ctx, &v1alpha1.GetAgentRequest{Atespace: atespace, Name: name})
+		if err != nil {
+			return fmt.Errorf("getting agent %q: %w", name, err)
+		}
+
+		return yaml.NewEncoder(os.Stdout).Encode(agent)
 	}
 
 	if (resource == "workspaces" || resource == "workspace") && len(args) == 1 {
@@ -657,7 +844,7 @@ func runGet(serverURL, atespace string, args []string) error {
 
 func runDescribe(serverURL, atespace string, args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("usage: ax describe <task|workspace|gateway|model> <name>")
+		return fmt.Errorf("usage: ax describe <agent|task|workspace|gateway|model> <name>")
 	}
 	kind := strings.ToLower(args[0])
 	name := args[1]
@@ -670,6 +857,15 @@ func runDescribe(serverURL, atespace string, args []string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+
+	if kind == "agent" || kind == "agents" {
+		agent, err := client.GetAgent(ctx, &v1alpha1.GetAgentRequest{Atespace: atespace, Name: name})
+		if err != nil {
+			return fmt.Errorf("getting agent %q: %w", name, err)
+		}
+		describeAgent(os.Stdout, agent, time.Now())
+		return nil
+	}
 
 	if kind == "model" || kind == "models" {
 		m, err := client.GetModel(ctx, &v1alpha1.GetModelRequest{Atespace: atespace, Name: name})
@@ -754,6 +950,10 @@ func runDescribe(serverURL, atespace string, args []string) error {
 		return nil
 	}
 
+	if kind != "task" && kind != "tasks" {
+		return fmt.Errorf("unknown resource %q (expected agent, task, workspace, gateway, or model)", kind)
+	}
+
 	task, err := client.GetTask(ctx, &v1alpha1.GetTaskRequest{Atespace: atespace, Name: name})
 	if err != nil {
 		return fmt.Errorf("getting task %q: %w", name, err)
@@ -762,14 +962,15 @@ func runDescribe(serverURL, atespace string, args []string) error {
 	return nil
 }
 
-// runDelete removes one resource by kind and name.
+// runDelete removes one resource by kind and name, or all tasks in a session.
 func runDelete(serverURL, atespace string, args []string) error {
-	if len(args) < 2 {
-		return fmt.Errorf("usage: ax delete <task|workspace|gateway|model> <name>")
-	}
-	kind, err := normalizeKind(args[0])
+	flags, err := parseDeleteArgs(args)
 	if err != nil {
 		return err
+	}
+	if flags.help {
+		fmt.Println(deleteUsage)
+		return nil
 	}
 
 	client, conn, err := getAXClient(serverURL)
@@ -779,23 +980,31 @@ func runDelete(serverURL, atespace string, args []string) error {
 	defer conn.Close()
 
 	timeout := 30 * time.Second
-	if kind == v1alpha1.KindTask {
+	if flags.kind == v1alpha1.KindTask || flags.kind == v1alpha1.KindAgent {
 		timeout = 2 * time.Minute
+	}
+	if flags.session != "" {
+		timeout = lifecycleRPCTimeout
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	return deleteResource(ctx, client, kind, atespace, args[1])
+	if flags.session != "" {
+		return deleteTasksBySession(ctx, client, atespace, flags.session, flags.cascade, os.Stdout)
+	}
+	return deleteResource(ctx, client, flags.kind, atespace, flags.name, flags.cascade)
 }
 
 // deleteResource requests deletion and prints a confirmation.
-func deleteResource(ctx context.Context, client v1alpha1.AXClient, kind, atespace, name string) error {
+func deleteResource(ctx context.Context, client v1alpha1.AXClient, kind, atespace, name string, cascade bool) error {
 	lower := strings.ToLower(kind)
 
 	var err error
 	switch kind {
+	case v1alpha1.KindAgent:
+		_, err = client.DeleteAgent(ctx, &v1alpha1.DeleteAgentRequest{Atespace: atespace, Name: name})
 	case v1alpha1.KindTask:
-		_, err = client.DeleteTask(ctx, &v1alpha1.DeleteTaskRequest{Atespace: atespace, Name: name})
+		_, err = client.DeleteTask(ctx, &v1alpha1.DeleteTaskRequest{Atespace: atespace, Name: name, Cascade: cascade})
 	case v1alpha1.KindWorkspace:
 		_, err = client.DeleteWorkspace(ctx, &v1alpha1.DeleteWorkspaceRequest{Atespace: atespace, Name: name})
 	case v1alpha1.KindGateway:
@@ -817,6 +1026,8 @@ func deleteResource(ctx context.Context, client v1alpha1.AXClient, kind, atespac
 // manifest kind, rejecting anything unknown.
 func normalizeKind(kind string) (string, error) {
 	switch strings.ToLower(strings.TrimSuffix(kind, "s")) {
+	case "agent":
+		return v1alpha1.KindAgent, nil
 	case "task":
 		return v1alpha1.KindTask, nil
 	case "workspace":
@@ -828,7 +1039,7 @@ func normalizeKind(kind string) (string, error) {
 	case "":
 		return "", errors.New("missing kind")
 	default:
-		return "", fmt.Errorf("unsupported kind %q (expected task, workspace, gateway, or model)", kind)
+		return "", fmt.Errorf("unsupported kind %q (expected agent, task, workspace, gateway, or model)", kind)
 	}
 }
 
@@ -864,18 +1075,27 @@ func manifestFromArgs(args []string) (data []byte, ok bool, err error) {
 // postgres.Store.Lock).
 const lifecycleRPCTimeout = 5 * time.Minute
 
-func runSuspend(serverURL, atespace string, args []string) error {
-	name := ""
+func parseLifecycleTarget(verb string, args []string) (kind, name string, err error) {
 	if len(args) == 1 {
-		name = args[0]
-	} else if len(args) >= 2 {
-		if args[0] == "task" || args[0] == "tasks" {
-			name = args[1]
-		} else {
-			name = args[0]
+		return v1alpha1.KindTask, args[0], nil
+	}
+	if len(args) >= 2 {
+		switch strings.ToLower(args[0]) {
+		case "task", "tasks":
+			return v1alpha1.KindTask, args[1], nil
+		case "agent", "agents":
+			return v1alpha1.KindAgent, args[1], nil
+		default:
+			return v1alpha1.KindTask, args[0], nil
 		}
-	} else {
-		return fmt.Errorf("usage: ax suspend task <name>")
+	}
+	return "", "", fmt.Errorf("usage: ax %s <agent|task> <name>", verb)
+}
+
+func runSuspend(serverURL, atespace string, args []string) error {
+	kind, name, err := parseLifecycleTarget("suspend", args)
+	if err != nil {
+		return err
 	}
 
 	client, conn, err := getAXClient(serverURL)
@@ -886,6 +1106,14 @@ func runSuspend(serverURL, atespace string, args []string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), lifecycleRPCTimeout)
 	defer cancel()
+
+	if kind == v1alpha1.KindAgent {
+		if _, err := client.SuspendAgent(ctx, &v1alpha1.SuspendAgentRequest{Atespace: atespace, Name: name}); err != nil {
+			return fmt.Errorf("suspending agent: %w", err)
+		}
+		fmt.Printf("agent.ax.io/%s suspended\n", name)
+		return nil
+	}
 
 	if _, err := client.SuspendTask(ctx, &v1alpha1.SuspendTaskRequest{Atespace: atespace, Name: name}); err != nil {
 		return fmt.Errorf("suspending task: %w", err)
@@ -896,17 +1124,9 @@ func runSuspend(serverURL, atespace string, args []string) error {
 }
 
 func runResume(serverURL, atespace string, args []string) error {
-	name := ""
-	if len(args) == 1 {
-		name = args[0]
-	} else if len(args) >= 2 {
-		if args[0] == "task" || args[0] == "tasks" {
-			name = args[1]
-		} else {
-			name = args[0]
-		}
-	} else {
-		return fmt.Errorf("usage: ax resume task <name>")
+	kind, name, err := parseLifecycleTarget("resume", args)
+	if err != nil {
+		return err
 	}
 
 	client, conn, err := getAXClient(serverURL)
@@ -917,6 +1137,14 @@ func runResume(serverURL, atespace string, args []string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), lifecycleRPCTimeout)
 	defer cancel()
+
+	if kind == v1alpha1.KindAgent {
+		if _, err := client.ResumeAgent(ctx, &v1alpha1.ResumeAgentRequest{Atespace: atespace, Name: name}); err != nil {
+			return fmt.Errorf("resuming agent: %w", err)
+		}
+		fmt.Printf("agent.ax.io/%s resumed\n", name)
+		return nil
+	}
 
 	if _, err := client.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Atespace: atespace, Name: name}); err != nil {
 		return fmt.Errorf("resuming task: %w", err)

@@ -297,6 +297,6 @@ func finish(t *commandTrace, err error, stderr io.Writer) int {
 	if errors.As(err, &exitErr) {
 		return exitErr.code
 	}
-	fmt.Fprintf(stderr, "Error: %v\n", err)
+	fmt.Fprintf(stderr, "Error: %s\n", formatCLIError(err))
 	return 1
 }

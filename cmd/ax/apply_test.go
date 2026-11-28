@@ -28,9 +28,17 @@ import (
 
 type mockAXClient struct {
 	v1alpha1.AXClient
+	createAgentFn     func(ctx context.Context, in *v1alpha1.CreateAgentRequest, opts ...grpc.CallOption) (*v1alpha1.Agent, error)
 	createTaskFn      func(ctx context.Context, in *v1alpha1.CreateTaskRequest, opts ...grpc.CallOption) (*v1alpha1.Task, error)
 	getWorkspaceFn    func(ctx context.Context, in *v1alpha1.GetWorkspaceRequest, opts ...grpc.CallOption) (*v1alpha1.Workspace, error)
 	createWorkspaceFn func(ctx context.Context, in *v1alpha1.CreateWorkspaceRequest, opts ...grpc.CallOption) (*v1alpha1.Workspace, error)
+}
+
+func (m *mockAXClient) CreateAgent(ctx context.Context, in *v1alpha1.CreateAgentRequest, opts ...grpc.CallOption) (*v1alpha1.Agent, error) {
+	if m.createAgentFn != nil {
+		return m.createAgentFn(ctx, in, opts...)
+	}
+	return m.AXClient.CreateAgent(ctx, in, opts...)
 }
 
 func (m *mockAXClient) CreateTask(ctx context.Context, in *v1alpha1.CreateTaskRequest, opts ...grpc.CallOption) (*v1alpha1.Task, error) {
@@ -251,5 +259,49 @@ func TestPrintWorkspaceRow(t *testing.T) {
 	want := "empty-phase\tdefault\t-\t0\t0\nready-ws\tprod\tReady\t1\t2\n"
 	if got := buf.String(); got != want {
 		t.Errorf("printWorkspaceRow() =\n%q\nwant:\n%q", got, want)
+	}
+}
+
+func TestApplyDocument_CreateAgentImmutable(t *testing.T) {
+	manifestYAML := `
+apiVersion: ax.io/v1alpha1
+kind: Agent
+metadata:
+  name: code-review
+  atespace: default
+spec:
+  gateway:
+    name: platform-gw
+  budget:
+    maxWallClock: "1800s"
+    maxConcurrentTasks: 2
+    maxTasks: 10
+`
+	var node yaml.Node
+	if err := yaml.Unmarshal([]byte(manifestYAML), &node); err != nil {
+		t.Fatalf("failed to parse YAML: %v", err)
+	}
+	docNode := node.Content[0]
+
+	created := false
+	client := &mockAXClient{
+		createAgentFn: func(ctx context.Context, in *v1alpha1.CreateAgentRequest, opts ...grpc.CallOption) (*v1alpha1.Agent, error) {
+			if created {
+				return nil, status.Errorf(codes.FailedPrecondition, "agent %s/%s already exists and is immutable", in.Agent.GetMetadata().GetAtespace(), in.Agent.GetMetadata().GetName())
+			}
+			created = true
+			return in.Agent, nil
+		},
+	}
+
+	kind, name, outcome, err := applyDocument(t.Context(), client, docNode, nil)
+	if err != nil {
+		t.Fatalf("applyDocument(Agent) error: %v", err)
+	}
+	if kind != v1alpha1.KindAgent || name != "code-review" || outcome != "created" {
+		t.Fatalf("applyDocument(Agent) = (%q, %q, %q), want (Agent, code-review, created)", kind, name, outcome)
+	}
+	if _, _, _, err := applyDocument(t.Context(), client, docNode, nil); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("reapply Agent error = %v, want FailedPrecondition", err)
 	}
 }

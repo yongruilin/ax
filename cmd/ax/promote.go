@@ -166,6 +166,23 @@ func runPromote(serverURL, atespace string, args []string) error {
 		return fmt.Errorf("getting task %q: %w", name, err)
 	}
 
+	if agentName := task.GetSpec().GetAgent(); agentName != "" {
+		if _, err := target.GetAgent(ctx, &v1alpha1.GetAgentRequest{Atespace: targetAtespace, Name: agentName}); err != nil {
+			if status.Code(err) == codes.NotFound {
+				return fmt.Errorf("task binds agent %q not found on target; apply the Agent on target first", agentName)
+			}
+			return fmt.Errorf("getting agent %q on the target: %w", agentName, err)
+		}
+	}
+	if parentName := task.GetSpec().GetParentTask(); parentName != "" {
+		if _, err := target.GetTask(ctx, &v1alpha1.GetTaskRequest{Atespace: targetAtespace, Name: parentName}); err != nil {
+			if status.Code(err) == codes.NotFound {
+				return fmt.Errorf("task references parentTask %q not found on target; promote or create the parent task on target first", parentName)
+			}
+			return fmt.Errorf("getting parent task %q on the target: %w", parentName, err)
+		}
+	}
+
 	// addGateway adds the step for a gateway that the target needs. A gateway
 	// the target already has is the target's own policy under that name, so it
 	// is reused as it is.
