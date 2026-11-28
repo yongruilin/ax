@@ -21,9 +21,11 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/google/ax/internal/lock"
@@ -110,6 +112,7 @@ type table string
 
 const (
 	tasksTable      table = "tasks"
+	agentsTable     table = "agents"
 	workspacesTable table = "workspaces"
 	gatewaysTable   table = "gateways"
 	modelsTable     table = "models"
@@ -237,13 +240,185 @@ func (s *Store) GetTask(ctx context.Context, atespace, name string) (*v1alpha1.T
 	return &task, nil
 }
 
-// ListTasks lists tasks ordered by most recently created first. A limit <= 0
+// ListTasks lists tasks matching filter ordered by most recently created first.
+// Filters are evaluated in SQL before LIMIT/OFFSET pagination. A limit <= 0
 // defaults to 50.
-func (s *Store) ListTasks(ctx context.Context, atespace string, limit, offset int64) ([]*v1alpha1.Task, error) {
+func (s *Store) ListTasks(ctx context.Context, atespace string, filter store.TaskFilter, limit, offset int64) ([]*v1alpha1.Task, error) {
 	if limit <= 0 {
 		limit = defaultPageLimit
 	}
-	return list(ctx, s, tasksTable, atespace, limit, offset, func() *v1alpha1.Task { return &v1alpha1.Task{} })
+	var (
+		clauses []string
+		args    []any
+	)
+	if atespace != "" && atespace != "*" {
+		args = append(args, atespace)
+		clauses = append(clauses, fmt.Sprintf(`atespace = $%d`, len(args)))
+	}
+	if filter.Agent != "" {
+		args = append(args, filter.Agent)
+		clauses = append(clauses, fmt.Sprintf(`data->'spec'->>'agent' = $%d`, len(args)))
+	}
+	if filter.ParentTask != "" {
+		args = append(args, filter.ParentTask)
+		clauses = append(clauses, fmt.Sprintf(`data->'spec'->>'parentTask' = $%d`, len(args)))
+	}
+	if filter.SessionID != "" {
+		args = append(args, filter.SessionID)
+		clauses = append(clauses, fmt.Sprintf(`data->'spec'->>'sessionId' = $%d`, len(args)))
+	}
+	if len(filter.Labels) > 0 {
+		labelJSON, err := json.Marshal(filter.Labels)
+		if err != nil {
+			return nil, fmt.Errorf("marshaling label filter: %w", err)
+		}
+		args = append(args, string(labelJSON))
+		clauses = append(clauses, fmt.Sprintf(`COALESCE(data->'metadata'->'labels', '{}'::jsonb) @> $%d::jsonb`, len(args)))
+	}
+
+	query := `SELECT data FROM tasks`
+	if len(clauses) > 0 {
+		query += ` WHERE ` + strings.Join(clauses, ` AND `)
+	}
+	query += ` ORDER BY saved_at DESC, atespace, name`
+	args = append(args, limit)
+	query += fmt.Sprintf(` LIMIT $%d`, len(args))
+	if offset > 0 {
+		args = append(args, offset)
+		query += fmt.Sprintf(` OFFSET $%d`, len(args))
+	}
+
+	rows, err := s.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("listing tasks: %w", err)
+	}
+	datas, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
+	if err != nil {
+		return nil, fmt.Errorf("listing tasks: %w", err)
+	}
+	out := make([]*v1alpha1.Task, 0, len(datas))
+	for _, data := range datas {
+		t := &v1alpha1.Task{}
+		if err := unmarshalOpts.Unmarshal(data, t); err != nil {
+			slog.Warn("skipping unreadable record", "table", tasksTable, "error", err)
+			continue
+		}
+		out = append(out, t)
+	}
+	return out, nil
+}
+
+// --- Task Fork Tags (internal) ---
+
+func (s *Store) SaveTaskForkTag(ctx context.Context, atespace, taskName, tagName string) error {
+	if taskName == "" {
+		return errors.New("task name is required")
+	}
+	if tagName == "" {
+		return errors.New("tag name is required")
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO task_fork_tags (atespace, task_name, tag_name, saved_at)
+		VALUES ($1, $2, $3, clock_timestamp())
+		ON CONFLICT (atespace, task_name) DO UPDATE
+		SET tag_name = EXCLUDED.tag_name, saved_at = EXCLUDED.saved_at`,
+		defaultAtespace(atespace), taskName, tagName)
+	if err != nil {
+		return fmt.Errorf("saving task fork tag: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) GetTaskForkTag(ctx context.Context, atespace, taskName string) (string, error) {
+	var tagName string
+	err := s.pool.QueryRow(ctx, `SELECT tag_name FROM task_fork_tags WHERE atespace = $1 AND task_name = $2`,
+		defaultAtespace(atespace), taskName).Scan(&tagName)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", store.ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("getting task fork tag: %w", err)
+	}
+	return tagName, nil
+}
+
+func (s *Store) DeleteTaskForkTag(ctx context.Context, atespace, taskName string) error {
+	if _, err := s.pool.Exec(ctx, `DELETE FROM task_fork_tags WHERE atespace = $1 AND task_name = $2`,
+		defaultAtespace(atespace), taskName); err != nil {
+		return fmt.Errorf("deleting task fork tag: %w", err)
+	}
+	return nil
+}
+
+// --- Agents ---
+
+// SaveAgent stores or replaces an immutable Agent while preserving its list
+// ordering (saved_at).
+func (s *Store) SaveAgent(ctx context.Context, agent *v1alpha1.Agent) error {
+	if agent.Metadata == nil {
+		agent.Metadata = &v1alpha1.ObjectMeta{}
+	}
+	if agent.Metadata.Name == "" {
+		return errors.New("agent name is required")
+	}
+	agent.Metadata.Atespace = defaultAtespace(agent.Metadata.Atespace)
+	if agent.ApiVersion == "" {
+		agent.ApiVersion = v1alpha1.APIVersion
+	}
+	if agent.Kind == "" {
+		agent.Kind = v1alpha1.KindAgent
+	}
+	if agent.Status == nil {
+		agent.Status = &v1alpha1.AgentStatus{}
+	}
+	return s.save(ctx, agentsTable, agent.Metadata, agent, true)
+}
+
+func (s *Store) GetAgent(ctx context.Context, atespace, name string) (*v1alpha1.Agent, error) {
+	var agent v1alpha1.Agent
+	if err := s.get(ctx, agentsTable, atespace, name, &agent); err != nil {
+		return nil, err
+	}
+	return &agent, nil
+}
+
+func (s *Store) ListAgents(ctx context.Context, atespace string, limit, offset int64) ([]*v1alpha1.Agent, error) {
+	if limit <= 0 {
+		limit = defaultPageLimit
+	}
+	return list(ctx, s, agentsTable, atespace, limit, offset, func() *v1alpha1.Agent { return &v1alpha1.Agent{} })
+}
+
+func (s *Store) UpdateAgentStatus(ctx context.Context, atespace, name string, status *v1alpha1.AgentStatus) error {
+	atespace = defaultAtespace(atespace)
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var data []byte
+		err := tx.QueryRow(ctx, `SELECT data FROM agents WHERE atespace = $1 AND name = $2 FOR UPDATE`,
+			atespace, name).Scan(&data)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return store.ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("getting agent: %w", err)
+		}
+		var agent v1alpha1.Agent
+		if err := unmarshalOpts.Unmarshal(data, &agent); err != nil {
+			return fmt.Errorf("unmarshaling agent: %w", err)
+		}
+		agent.Status = status
+		if data, err = protojson.Marshal(&agent); err != nil {
+			return fmt.Errorf("marshaling agent status: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE agents SET data = $3 WHERE atespace = $1 AND name = $2`,
+			atespace, name, string(data)); err != nil {
+			return fmt.Errorf("updating agent status: %w", err)
+		}
+		return nil
+	})
+}
+
+func (s *Store) DeleteAgent(ctx context.Context, atespace, name string) error {
+	return s.delete(ctx, agentsTable, atespace, name)
 }
 
 // UpdateTaskStatus replaces only the status of a task. It does not change the

@@ -13,6 +13,30 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS tasks_saved_at_idx ON tasks (saved_at DESC, atespace, name);
 CREATE INDEX IF NOT EXISTS tasks_atespace_saved_at_idx ON tasks (atespace, saved_at DESC, name);
+CREATE INDEX IF NOT EXISTS tasks_agent_idx ON tasks (atespace, (data->'spec'->>'agent'));
+CREATE INDEX IF NOT EXISTS tasks_parent_task_idx ON tasks (atespace, (data->'spec'->>'parentTask'));
+CREATE INDEX IF NOT EXISTS tasks_session_id_idx ON tasks (atespace, (data->'spec'->>'sessionId'));
+
+-- Internal mapping from a forked Task to the temporary Substrate snapshot Tag
+-- created for it. Kept out of public TaskStatus so Substrate tag names never
+-- leak on the API surface.
+CREATE TABLE IF NOT EXISTS task_fork_tags (
+    atespace  text        NOT NULL,
+    task_name text        NOT NULL,
+    tag_name  text        NOT NULL,
+    saved_at  timestamptz NOT NULL,
+    PRIMARY KEY (atespace, task_name)
+);
+
+CREATE TABLE IF NOT EXISTS agents (
+    atespace text        NOT NULL,
+    name     text        NOT NULL,
+    data     jsonb       NOT NULL,
+    saved_at timestamptz NOT NULL,
+    PRIMARY KEY (atespace, name)
+);
+CREATE INDEX IF NOT EXISTS agents_saved_at_idx ON agents (saved_at DESC, atespace, name);
+CREATE INDEX IF NOT EXISTS agents_atespace_saved_at_idx ON agents (atespace, saved_at DESC, name);
 
 CREATE TABLE IF NOT EXISTS workspaces (
     atespace text        NOT NULL,

@@ -39,6 +39,8 @@ func clone[T proto.Message](m T) T {
 type MemoryStore struct {
 	mu         sync.RWMutex
 	tasks      map[string]*v1alpha1.Task
+	forkTags   map[string]string
+	agents     map[string]*v1alpha1.Agent
 	models     map[string]*v1alpha1.Model
 	workspaces map[string]*v1alpha1.Workspace
 	gateways   map[string]*v1alpha1.Gateway
@@ -50,6 +52,8 @@ var _ store.Store = (*MemoryStore)(nil)
 func NewStore() *MemoryStore {
 	return &MemoryStore{
 		tasks:      make(map[string]*v1alpha1.Task),
+		forkTags:   make(map[string]string),
+		agents:     make(map[string]*v1alpha1.Agent),
 		models:     make(map[string]*v1alpha1.Model),
 		workspaces: make(map[string]*v1alpha1.Workspace),
 		gateways:   make(map[string]*v1alpha1.Gateway),
@@ -132,18 +136,141 @@ func (s *MemoryStore) GetTask(ctx context.Context, atespace, name string) (*v1al
 	return clone(t), nil
 }
 
-func (s *MemoryStore) ListTasks(ctx context.Context, atespace string, limit, offset int64) ([]*v1alpha1.Task, error) {
+func (s *MemoryStore) ListTasks(ctx context.Context, atespace string, filter store.TaskFilter, limit, offset int64) ([]*v1alpha1.Task, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	var result []*v1alpha1.Task
 	for _, t := range s.tasks {
-		if atespace == "" || atespace == "*" || t.Metadata.Atespace == atespace {
-			result = append(result, clone(t))
+		if atespace != "" && atespace != "*" && t.Metadata.Atespace != atespace {
+			continue
+		}
+		if !matchesTaskFilter(t, filter) {
+			continue
+		}
+		result = append(result, clone(t))
+	}
+	sortByKey(result)
+	return paginate(result, limit, offset), nil
+}
+
+func matchesTaskFilter(t *v1alpha1.Task, filter store.TaskFilter) bool {
+	if filter.Agent != "" && t.GetSpec().GetAgent() != filter.Agent {
+		return false
+	}
+	if filter.ParentTask != "" && t.GetSpec().GetParentTask() != filter.ParentTask {
+		return false
+	}
+	if filter.SessionID != "" && t.GetSpec().GetSessionId() != filter.SessionID {
+		return false
+	}
+	if len(filter.Labels) > 0 {
+		labels := t.GetMetadata().GetLabels()
+		for k, want := range filter.Labels {
+			if got, ok := labels[k]; !ok || got != want {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s *MemoryStore) SaveTaskForkTag(ctx context.Context, atespace, taskName, tagName string) error {
+	if taskName == "" {
+		return errors.New("task name is required")
+	}
+	if tagName == "" {
+		return errors.New("tag name is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.forkTags[taskKey(atespace, taskName)] = tagName
+	return nil
+}
+
+func (s *MemoryStore) GetTaskForkTag(ctx context.Context, atespace, taskName string) (string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	tag, ok := s.forkTags[taskKey(atespace, taskName)]
+	if !ok {
+		return "", store.ErrNotFound
+	}
+	return tag, nil
+}
+
+func (s *MemoryStore) DeleteTaskForkTag(ctx context.Context, atespace, taskName string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.forkTags, taskKey(atespace, taskName))
+	return nil
+}
+
+func (s *MemoryStore) SaveAgent(ctx context.Context, agent *v1alpha1.Agent) error {
+	if agent.Metadata == nil {
+		agent.Metadata = &v1alpha1.ObjectMeta{}
+	}
+	if agent.Metadata.Name == "" {
+		return errors.New("agent name is required")
+	}
+	if agent.Metadata.Atespace == "" {
+		agent.Metadata.Atespace = "default"
+	}
+	if agent.ApiVersion == "" {
+		agent.ApiVersion = v1alpha1.APIVersion
+	}
+	if agent.Kind == "" {
+		agent.Kind = v1alpha1.KindAgent
+	}
+	if agent.Status == nil {
+		agent.Status = &v1alpha1.AgentStatus{}
+	}
+	key := taskKey(agent.Metadata.Atespace, agent.Metadata.Name)
+	s.mu.Lock()
+	s.agents[key] = clone(agent)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *MemoryStore) GetAgent(ctx context.Context, atespace, name string) (*v1alpha1.Agent, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	a, ok := s.agents[taskKey(atespace, name)]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	return clone(a), nil
+}
+
+func (s *MemoryStore) ListAgents(ctx context.Context, atespace string, limit, offset int64) ([]*v1alpha1.Agent, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var result []*v1alpha1.Agent
+	for _, a := range s.agents {
+		if atespace == "" || atespace == "*" || a.Metadata.Atespace == atespace {
+			result = append(result, clone(a))
 		}
 	}
 	sortByKey(result)
 	return paginate(result, limit, offset), nil
+}
+
+func (s *MemoryStore) UpdateAgentStatus(ctx context.Context, atespace, name string, status *v1alpha1.AgentStatus) error {
+	key := taskKey(atespace, name)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, ok := s.agents[key]
+	if !ok {
+		return store.ErrNotFound
+	}
+	a.Status = clone(status)
+	return nil
+}
+
+func (s *MemoryStore) DeleteAgent(ctx context.Context, atespace, name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.agents, taskKey(atespace, name))
+	return nil
 }
 
 func (s *MemoryStore) UpdateTaskStatus(ctx context.Context, atespace, name string, status *v1alpha1.TaskStatus) error {

@@ -475,7 +475,7 @@ func (s *Server) getTask(ctx context.Context, atespace, name string) (*v1alpha1.
 // listTasks returns a page of tasks with their Substrate-owned status filled
 // in, using one ListActors call per atespace.
 func (s *Server) listTasks(ctx context.Context, atespace string, limit, offset int64) ([]*v1alpha1.Task, error) {
-	tasks, err := s.store.ListTasks(ctx, atespace, limit, offset)
+	tasks, err := s.store.ListTasks(ctx, atespace, store.TaskFilter{}, limit, offset)
 	if err != nil {
 		return tasks, err
 	}

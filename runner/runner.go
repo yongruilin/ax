@@ -241,6 +241,9 @@ func runTask(ctx context.Context, cfg Config, metaServer *metadata.Server, task 
 	drop := pushed && cfg.DropPrivileges != nil && *cfg.DropPrivileges
 	metadataURL := metaServer.MetadataURL()
 	_ = os.Setenv("AX_METADATA_URL", metadataURL)
+	if sid := task.GetSpec().GetSessionId(); sid != "" {
+		_ = os.Setenv(SessionIDEnv, sid)
+	}
 	for _, e := range task.GetSpec().GetEnv() {
 		_ = os.Setenv(e.GetName(), e.GetValue())
 	}
@@ -376,12 +379,16 @@ func reportExit(cfg Config, cmd *exec.Cmd, err error) {
 }
 
 // commandEnv builds the environment for the task command: the runner's own
-// environment, the metadata URL, the Task's spec.env entries, and the
-// workspace path, which spec.env cannot change.
+// environment, the metadata URL, the Task's spec.env entries, AX_SESSION_ID
+// (when spec.session_id is set), and the workspace path, which spec.env cannot
+// change.
 func commandEnv(task *v1alpha1.Task, metadataURL, wsPath string) []string {
 	env := append(os.Environ(), "AX_METADATA_URL="+metadataURL)
 	for _, e := range task.GetSpec().GetEnv() {
 		env = append(env, fmt.Sprintf("%s=%s", e.GetName(), e.GetValue()))
+	}
+	if sid := task.GetSpec().GetSessionId(); sid != "" {
+		env = append(env, SessionIDEnv+"="+sid)
 	}
 	return append(env, WorkspaceEnv+"="+wsPath)
 }

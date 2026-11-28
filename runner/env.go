@@ -21,6 +21,11 @@ import (
 	"path/filepath"
 )
 
+// SessionIDEnv is the environment variable exported directly to task commands
+// (and runner-inherited guest sessions) carrying Task.spec.session_id.
+// AX_SESSION_FILE continues to be written alongside it for compatibility.
+const SessionIDEnv = "AX_SESSION_ID"
+
 // caBundleEnv are the variables through which common tools find their CA
 // certificates.
 var caBundleEnv = []string{"SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO"}

@@ -617,6 +617,9 @@ func TestIsTransientError(t *testing.T) {
 	if !IsTransientError(status.Error(codes.Aborted, "version conflict")) {
 		t.Error("expected codes.Aborted to be transient")
 	}
+	if !IsTransientError(status.Error(codes.ResourceExhausted, "no worker available")) {
+		t.Error("expected codes.ResourceExhausted to be transient")
+	}
 	if !IsTransientError(context.DeadlineExceeded) {
 		t.Error("expected context.DeadlineExceeded to be transient")
 	}

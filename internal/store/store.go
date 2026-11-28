@@ -27,13 +27,34 @@ var (
 
 // TODO(jbd): Better pagination.
 
+// TaskFilter narrows ListTasks results before pagination. Empty fields match
+// all tasks.
+type TaskFilter struct {
+	Agent      string
+	ParentTask string
+	SessionID  string
+	Labels     map[string]string
+}
+
 // Store defines the storage interface for AX resources.
 type Store interface {
 	SaveTask(ctx context.Context, task *v1alpha1.Task) error
 	GetTask(ctx context.Context, atespace, name string) (*v1alpha1.Task, error)
-	ListTasks(ctx context.Context, atespace string, limit, offset int64) ([]*v1alpha1.Task, error)
+	ListTasks(ctx context.Context, atespace string, filter TaskFilter, limit, offset int64) ([]*v1alpha1.Task, error)
 	UpdateTaskStatus(ctx context.Context, atespace, name string, status *v1alpha1.TaskStatus) error
 	DeleteTask(ctx context.Context, atespace, name string) error
+
+	// Internal fork tag tracking keeps temporary Substrate snapshot Tag names
+	// out of public TaskStatus while ensuring clean deletion after actor removal.
+	SaveTaskForkTag(ctx context.Context, atespace, taskName, tagName string) error
+	GetTaskForkTag(ctx context.Context, atespace, taskName string) (string, error)
+	DeleteTaskForkTag(ctx context.Context, atespace, taskName string) error
+
+	SaveAgent(ctx context.Context, agent *v1alpha1.Agent) error
+	GetAgent(ctx context.Context, atespace, name string) (*v1alpha1.Agent, error)
+	ListAgents(ctx context.Context, atespace string, limit, offset int64) ([]*v1alpha1.Agent, error)
+	UpdateAgentStatus(ctx context.Context, atespace, name string, status *v1alpha1.AgentStatus) error
+	DeleteAgent(ctx context.Context, atespace, name string) error
 
 	SaveWorkspace(ctx context.Context, ws *v1alpha1.Workspace) error
 	GetWorkspace(ctx context.Context, atespace, name string) (*v1alpha1.Workspace, error)
