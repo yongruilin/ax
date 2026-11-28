@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -391,5 +392,145 @@ func TestSaveTaskPreservesUnspecifiedState(t *testing.T) {
 	}
 	if got.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_UNSPECIFIED {
 		t.Fatalf("stored state = %v, want UNSPECIFIED", got.GetStatus().GetState())
+	}
+}
+
+func TestListTasks_PrePaginationFilters(t *testing.T) {
+	s := openTest(t, Options{})
+	ctx := t.Context()
+
+	tasks := []*v1alpha1.Task{
+		{
+			Metadata: &v1alpha1.ObjectMeta{Name: "t1", Atespace: "default", Labels: map[string]string{"env": "prod", "tier": "a"}},
+			Spec:     &v1alpha1.TaskSpec{Agent: "ag-1", ParentTask: "root", SessionId: "sess-1"},
+		},
+		{
+			Metadata: &v1alpha1.ObjectMeta{Name: "t2", Atespace: "default", Labels: map[string]string{"env": "dev"}},
+			Spec:     &v1alpha1.TaskSpec{Agent: "ag-2", ParentTask: "other", SessionId: "sess-2"},
+		},
+		{
+			Metadata: &v1alpha1.ObjectMeta{Name: "t3", Atespace: "default", Labels: map[string]string{"env": "prod", "tier": "b"}},
+			Spec:     &v1alpha1.TaskSpec{Agent: "ag-1", ParentTask: "root", SessionId: "sess-1"},
+		},
+		{
+			Metadata: &v1alpha1.ObjectMeta{Name: "t4", Atespace: "default", Labels: map[string]string{"env": "prod", "tier": "a"}},
+			Spec:     &v1alpha1.TaskSpec{Agent: "ag-1", ParentTask: "root", SessionId: "sess-1"},
+		},
+	}
+	for _, tk := range tasks {
+		if err := s.SaveTask(ctx, tk); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	names := func(items []*v1alpha1.Task) []string {
+		out := make([]string, 0, len(items))
+		for _, item := range items {
+			out = append(out, item.GetMetadata().GetName())
+		}
+		return out
+	}
+
+	// Postgres orders newest first: matching [t4, t3, t1] before pagination ->
+	// limit=1, offset=1 MUST return [t3].
+	got, err := s.ListTasks(ctx, "default", store.TaskFilter{
+		Agent:      "ag-1",
+		ParentTask: "root",
+		SessionID:  "sess-1",
+		Labels:     map[string]string{"env": "prod"},
+	}, 1, 1)
+	if err != nil || !slices.Equal(names(got), []string{"t3"}) {
+		t.Fatalf("filtered page = %v, %v; want [t3]", names(got), err)
+	}
+
+	gotMultiLabel, err := s.ListTasks(ctx, "default", store.TaskFilter{
+		Labels: map[string]string{"env": "prod", "tier": "a"},
+	}, 10, 0)
+	if err != nil || !slices.Equal(names(gotMultiLabel), []string{"t4", "t1"}) {
+		t.Fatalf("multi-label filter = %v, %v; want [t4 t1]", names(gotMultiLabel), err)
+	}
+}
+
+func TestAgentCRUD(t *testing.T) {
+	s := openTest(t, Options{})
+	ctx := t.Context()
+
+	if _, err := s.GetAgent(ctx, "default", "missing"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetAgent(missing) = %v, want ErrNotFound", err)
+	}
+	if err := s.UpdateAgentStatus(ctx, "default", "missing", &v1alpha1.AgentStatus{}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("UpdateAgentStatus(missing) = %v, want ErrNotFound", err)
+	}
+
+	for _, name := range []string{"ag-b", "ag-a"} {
+		if err := s.SaveAgent(ctx, &v1alpha1.Agent{
+			Metadata: &v1alpha1.ObjectMeta{Name: name, Atespace: "default"},
+			Spec:     &v1alpha1.AgentSpec{Gateway: &v1alpha1.GatewayRef{Name: "gw"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	st := &v1alpha1.AgentStatus{TotalTasks: 3}
+	if err := s.UpdateAgentStatus(ctx, "default", "ag-a", st); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetAgent(ctx, "default", "ag-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.GetStatus().GetTotalTasks() != 3 {
+		t.Fatalf("unexpected agent status: %+v", got.GetStatus())
+	}
+
+	// Newest first: [ag-a, ag-b] -> limit=1, offset=1 yields [ag-b].
+	page, err := s.ListAgents(ctx, "default", 1, 1)
+	if err != nil || len(page) != 1 || page[0].GetMetadata().GetName() != "ag-b" {
+		t.Fatalf("ListAgents(limit=1, offset=1) = %v, %v; want [ag-b]", page, err)
+	}
+
+	if err := s.DeleteAgent(ctx, "default", "ag-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetAgent(ctx, "default", "ag-a"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetAgent(deleted) = %v, want ErrNotFound", err)
+	}
+}
+
+func TestTaskForkTags(t *testing.T) {
+	s := openTest(t, Options{})
+	ctx := t.Context()
+
+	if _, err := s.GetTaskForkTag(ctx, "default", "child"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetTaskForkTag(missing) = %v, want ErrNotFound", err)
+	}
+	if err := s.SaveTaskForkTag(ctx, "default", "child", "ax-fork-0123456789abcdef"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.GetTaskForkTag(ctx, "default", "child")
+	if err != nil || got != "ax-fork-0123456789abcdef" {
+		t.Fatalf("GetTaskForkTag = %q, %v; want ax-fork-0123456789abcdef", got, err)
+	}
+	if err := s.DeleteTaskForkTag(ctx, "default", "child"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetTaskForkTag(ctx, "default", "child"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetTaskForkTag(after delete) = %v, want ErrNotFound", err)
+	}
+
+	// DeleteTask must also clean up any leftover task_fork_tags row.
+	if err := s.SaveTask(ctx, &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "child-with-tag", Atespace: "default"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveTaskForkTag(ctx, "default", "child-with-tag", "ax-fork-fedcba9876543210"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteTask(ctx, "default", "child-with-tag"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetTaskForkTag(ctx, "default", "child-with-tag"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetTaskForkTag(after DeleteTask) = %v, want ErrNotFound", err)
 	}
 }

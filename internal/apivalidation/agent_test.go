@@ -16,6 +16,7 @@ package apivalidation_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,16 @@ import (
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
+
+func oversizedOrchestratorEnv() []*v1alpha1.EnvVar {
+	count := apivalidation.MaxTaskYAMLSize/apivalidation.MaxEnvValueSize + 2
+	env := make([]*v1alpha1.EnvVar, 0, count)
+	val := strings.Repeat("v", apivalidation.MaxEnvValueSize)
+	for i := range count {
+		env = append(env, &v1alpha1.EnvVar{Name: fmt.Sprintf("VAR_%d", i), Value: val})
+	}
+	return env
+}
 
 func TestValidateCreateAgentRequest(t *testing.T) {
 	img := &v1alpha1.Profile{Image: "us-docker.pkg.dev/p/img@sha256:abc"}
@@ -106,6 +117,36 @@ func TestValidateCreateAgentRequest(t *testing.T) {
 				},
 			},
 			wantErr: "spec.orchestrator.config:",
+		},
+		{
+			name: "orchestrator oversized env value",
+			req: &v1alpha1.CreateAgentRequest{
+				Agent: &v1alpha1.Agent{
+					Metadata: &v1alpha1.ObjectMeta{Name: "orch-big-env"},
+					Spec: &v1alpha1.AgentSpec{
+						Orchestrator: &v1alpha1.AgentOrchestratorSpec{
+							Profile: img,
+							Env:     []*v1alpha1.EnvVar{{Name: "HUGE", Value: strings.Repeat("x", apivalidation.MaxEnvValueSize+1)}},
+						},
+					},
+				},
+			},
+			wantErr: "spec.orchestrator.env[0].value:",
+		},
+		{
+			name: "orchestrator oversized launch payload",
+			req: &v1alpha1.CreateAgentRequest{
+				Agent: &v1alpha1.Agent{
+					Metadata: &v1alpha1.ObjectMeta{Name: "orch-big-yaml"},
+					Spec: &v1alpha1.AgentSpec{
+						Orchestrator: &v1alpha1.AgentOrchestratorSpec{
+							Profile: img,
+							Env:     oversizedOrchestratorEnv(),
+						},
+					},
+				},
+			},
+			wantErr: "spec.orchestrator: encoded launch configuration",
 		},
 		{
 			name: "negative maxConcurrentTasks",

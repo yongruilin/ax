@@ -15,6 +15,7 @@
 package server_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -26,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/ax/internal/apivalidation"
 	"github.com/google/ax/internal/controller"
 	"github.com/google/ax/internal/lock"
 	"github.com/google/ax/internal/server"
@@ -37,6 +39,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func newOrchestrationHarness(t *testing.T, nowFn func() time.Time) (*server.Server, *memory.MemoryStore, *substratetest.Server) {
@@ -737,5 +740,347 @@ func TestOrchestration_SiblingOrchestratorLifecycleDeleteAgentAndZeroWakeReads(t
 	}
 	if _, err := srv.GetAgent(ctx, &v1alpha1.GetAgentRequest{Name: "orch-swarm"}); status.Code(err) != codes.NotFound {
 		t.Fatalf("GetAgent after DeleteAgent = %v, want NotFound", err)
+	}
+}
+
+type hookLocker struct {
+	inner      lock.Locker
+	mu         sync.Mutex
+	beforeLock func(kind, atespace, name string)
+}
+
+func (h *hookLocker) Lock(ctx context.Context, kind, atespace, name string) (func(), error) {
+	h.mu.Lock()
+	fn := h.beforeLock
+	h.mu.Unlock()
+	if fn != nil {
+		fn(kind, atespace, name)
+	}
+	return h.inner.Lock(ctx, kind, atespace, name)
+}
+
+func (h *hookLocker) RLock(ctx context.Context, kind, atespace, name string) (func(), error) {
+	return h.inner.RLock(ctx, kind, atespace, name)
+}
+
+func TestOrchestration_TOCTOUPeekReturnsAborted(t *testing.T) {
+	ctx := t.Context()
+	st := memory.NewStore()
+	sub := substratetest.NewServer(t)
+	locker := &hookLocker{inner: lock.NewMemoryLocker()}
+	tm := newTestTaskManager(sub)
+	agents := controller.NewAgentManager(sub.Client(), locker, controller.AgentManagerOptions{
+		WorkspaceReadyTimeout: 500 * time.Millisecond,
+	})
+	now := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+	srv := server.NewServer(st, tm, server.Options{
+		Locker:       locker,
+		AgentManager: agents,
+		Now:          func() time.Time { return now },
+	})
+
+	img := &v1alpha1.Profile{Image: "ghcr.io/org/w@sha256:111"}
+	if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "t-race"},
+		Spec:     &v1alpha1.TaskSpec{Profile: img},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	mutateAgentOnce := func(newAgent string) {
+		var fired atomic.Bool
+		locker.mu.Lock()
+		locker.beforeLock = func(kind, atespace, name string) {
+			if kind != "task" || !fired.CompareAndSwap(false, true) {
+				return
+			}
+			tk, err := st.GetTask(ctx, "default", "t-race")
+			if err != nil {
+				return
+			}
+			tk.Spec.Agent = newAgent
+			_ = st.SaveTask(ctx, tk)
+		}
+		locker.mu.Unlock()
+	}
+
+	// 1. ResumeTask: task's agent binding mutates between unlocked peek and task lock -> Aborted.
+	mutateAgentOnce("new-agent")
+	if _, err := srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Name: "t-race"}); status.Code(err) != codes.Aborted {
+		t.Fatalf("ResumeTask with concurrent agent change = %v, want Aborted", err)
+	}
+
+	// Reset t-race back to unbound (agent="").
+	tk, err := st.GetTask(ctx, "default", "t-race")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tk.Spec.Agent = ""
+	if err := st.SaveTask(ctx, tk); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. ForkTask: source task's agent binding mutates between unlocked peek and task lock -> Aborted.
+	mutateAgentOnce("new-agent")
+	if _, err := srv.ForkTask(ctx, &v1alpha1.ForkTaskRequest{
+		SourceTask: "t-race",
+		Name:       "t-race-child",
+	}); status.Code(err) != codes.Aborted {
+		t.Fatalf("ForkTask with concurrent agent change = %v, want Aborted", err)
+	}
+
+	// 3. ExpireTask: task's agent binding mutates between unlocked peek and task lock -> Aborted.
+	tk, err = st.GetTask(ctx, "default", "t-race")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tk.Spec.Agent = ""
+	tk.Status = &v1alpha1.TaskStatus{BudgetDeadline: timestamppb.New(now.Add(-time.Minute))}
+	if err := st.SaveTask(ctx, tk); err != nil {
+		t.Fatal(err)
+	}
+	mutateAgentOnce("new-agent")
+	if err := srv.ExpireTask(ctx, "default", "t-race"); status.Code(err) != codes.Aborted {
+		t.Fatalf("ExpireTask with concurrent agent change = %v, want Aborted", err)
+	}
+}
+
+func TestOrchestration_FailClosedGetActorAndExpireOrdering(t *testing.T) {
+	ctx := t.Context()
+	var mu sync.Mutex
+	cur := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return cur
+	}
+
+	srv, st, sub := newOrchestrationHarness(t, nowFn)
+	enforcer := controller.NewBudgetEnforcer(st, srv, controller.BudgetEnforcerOptions{Now: nowFn})
+
+	if _, err := srv.CreateAgent(ctx, &v1alpha1.CreateAgentRequest{Agent: &v1alpha1.Agent{
+		Metadata: &v1alpha1.ObjectMeta{Name: "fc-agent"},
+		Spec: &v1alpha1.AgentSpec{
+			WorkerProfile: &v1alpha1.Profile{Image: "ghcr.io/org/w@sha256:111"},
+			Budget: &v1alpha1.BudgetSpec{
+				MaxConcurrentTasks: 1,
+				MaxWallClock:       durationpb.New(10 * time.Minute),
+			},
+		},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"fc-1", "fc-2"} {
+		if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Name: name},
+			Spec:     &v1alpha1.TaskSpec{Agent: "fc-agent"},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Name: "fc-1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Inject transient GetActor failure on Substrate.
+	sub.SetErrors(substratetest.Errors{GetActor: status.Error(codes.Unavailable, "substrate blip")})
+
+	// 1. ResumeTask must fail closed (NEVER treat unreadable actors as 0 active).
+	if _, err := srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Name: "fc-2"}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("ResumeTask during GetActor error = %v, want Unavailable", err)
+	}
+	if a, _ := sub.Actor("default", "fc-2"); a.GetStatus().GetState() != ateapipb.ActorState_ACTOR_STATE_SUSPENDED {
+		t.Fatalf("fc-2 actor state = %v, want SUSPENDED", a.GetStatus().GetState())
+	}
+
+	// 2. SuspendAgent must fail closed on unreadable member actors.
+	if _, err := srv.SuspendAgent(ctx, &v1alpha1.SuspendAgentRequest{Name: "fc-agent"}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("SuspendAgent during GetActor error = %v, want Unavailable", err)
+	}
+
+	// 3. ExpireAgent must fail closed and MUST NOT persist BudgetExceeded on Agent
+	// before member suspension succeeds so the next sweep retries cleanly.
+	mu.Lock()
+	cur = cur.Add(15 * time.Minute)
+	mu.Unlock()
+	if err := enforcer.SweepOnce(ctx); err == nil {
+		t.Fatal("expected SweepOnce to return error during GetActor outage")
+	}
+	storedAg, err := st.GetAgent(ctx, "default", "fc-agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if controller.IsBudgetExceeded(storedAg.GetStatus().GetConditions()) {
+		t.Fatal("Agent was marked BudgetExceeded before member tasks were suspended")
+	}
+
+	// 4. Once Substrate recovers, the next SweepOnce suspends fc-1 and marks both expired.
+	sub.SetErrors(substratetest.Errors{})
+	if err := enforcer.SweepOnce(ctx); err != nil {
+		t.Fatalf("SweepOnce after recovery: %v", err)
+	}
+	if a, _ := sub.Actor("default", "fc-1"); a.GetStatus().GetState() != ateapipb.ActorState_ACTOR_STATE_SUSPENDED {
+		t.Fatalf("fc-1 actor state after recovery sweep = %v, want SUSPENDED", a.GetStatus().GetState())
+	}
+	storedAg, err = st.GetAgent(ctx, "default", "fc-agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !controller.IsBudgetExceeded(storedAg.GetStatus().GetConditions()) {
+		t.Fatalf("expected Agent BudgetExceeded after recovery sweep, got %+v", storedAg.GetStatus().GetConditions())
+	}
+}
+
+func TestOrchestration_ExpireTaskSucceedsAfterWorkspaceDeleted(t *testing.T) {
+	ctx := t.Context()
+	var mu sync.Mutex
+	cur := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return cur
+	}
+
+	srv, st, sub := newOrchestrationHarness(t, nowFn)
+	enforcer := controller.NewBudgetEnforcer(st, srv, controller.BudgetEnforcerOptions{Now: nowFn})
+
+	if _, err := srv.CreateWorkspace(ctx, &v1alpha1.CreateWorkspaceRequest{Workspace: &v1alpha1.Workspace{
+		Metadata: &v1alpha1.ObjectMeta{Name: "ws-ephemeral"},
+		Spec:     &v1alpha1.WorkspaceSpec{Profile: &v1alpha1.Profile{Image: "ghcr.io/org/w@sha256:111"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	// Task omits spec.profile and inherits it from ws-ephemeral.
+	if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "t-ws-budget"},
+		Spec: &v1alpha1.TaskSpec{
+			Workspace: &v1alpha1.WorkspaceRef{Name: "ws-ephemeral"},
+			Budget:    &v1alpha1.BudgetSpec{MaxWallClock: durationpb.New(5 * time.Minute)},
+		},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Name: "t-ws-budget"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Delete the Workspace while the Task is running, then expire the budget.
+	if _, err := srv.DeleteWorkspace(ctx, &v1alpha1.DeleteWorkspaceRequest{Name: "ws-ephemeral"}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	cur = cur.Add(6 * time.Minute)
+	mu.Unlock()
+	if err := enforcer.SweepOnce(ctx); err != nil {
+		t.Fatalf("SweepOnce after workspace deletion: %v", err)
+	}
+	if a, _ := sub.Actor("default", "t-ws-budget"); a.GetStatus().GetState() != ateapipb.ActorState_ACTOR_STATE_SUSPENDED {
+		t.Fatalf("actor state = %v, want SUSPENDED", a.GetStatus().GetState())
+	}
+	gotTask, err := srv.GetTask(ctx, &v1alpha1.GetTaskRequest{Name: "t-ws-budget"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !controller.IsBudgetExceeded(gotTask.GetStatus().GetConditions()) {
+		t.Fatalf("expected ConditionBudget=False(BudgetExceeded), got %+v", gotTask.GetStatus().GetConditions())
+	}
+}
+
+func TestOrchestration_AgentReadyConditionLiveNotStored(t *testing.T) {
+	ctx := t.Context()
+	st := memory.NewStore()
+	sub := substratetest.NewServer(t)
+	locker := lock.NewMemoryLocker()
+	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer router.Close()
+
+	tm := newTestTaskManager(sub)
+	agents := controller.NewAgentManager(sub.Client(), locker, controller.AgentManagerOptions{
+		RouterURL:             router.URL,
+		WorkspaceReadyTimeout: 500 * time.Millisecond,
+		HTTPClient:            router.Client(),
+	})
+	srv := server.NewServer(st, tm, server.Options{Locker: locker, AgentManager: agents})
+
+	findReady := func(conds []*v1alpha1.Condition) *v1alpha1.Condition {
+		for _, c := range conds {
+			if c.GetType() == v1alpha1.ConditionReady {
+				return c
+			}
+		}
+		return nil
+	}
+
+	// 1. External-brain agent: Ready=True on read, never persisted to store.
+	ext, err := srv.CreateAgent(ctx, &v1alpha1.CreateAgentRequest{Agent: &v1alpha1.Agent{
+		Metadata: &v1alpha1.ObjectMeta{Name: "ext-ready"},
+		Spec:     &v1alpha1.AgentSpec{WorkerProfile: &v1alpha1.Profile{Image: "ghcr.io/org/w@sha256:111"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := findReady(ext.GetStatus().GetConditions()); c == nil || c.GetStatus() != "True" {
+		t.Fatalf("external agent Ready condition = %+v, want True", c)
+	}
+	storedExt, err := st.GetAgent(ctx, "default", "ext-ready")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := findReady(storedExt.GetStatus().GetConditions()); c != nil {
+		t.Fatalf("Ready condition leaked into stored external agent: %+v", c)
+	}
+
+	// 2. Sibling orchestrator agent: Ready=False(Suspended) -> Ready=True(TaskRunning), never stored.
+	orch, err := srv.CreateAgent(ctx, &v1alpha1.CreateAgentRequest{Agent: &v1alpha1.Agent{
+		Metadata: &v1alpha1.ObjectMeta{Name: "orch-ready"},
+		Spec: &v1alpha1.AgentSpec{
+			Orchestrator: &v1alpha1.AgentOrchestratorSpec{
+				Profile:  &v1alpha1.Profile{Image: "ghcr.io/org/orch@sha256:222"},
+				Commands: []string{"/bin/orch"},
+			},
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := findReady(orch.GetStatus().GetConditions()); c == nil || c.GetStatus() != "False" || c.GetReason() != v1alpha1.ReasonSuspended {
+		t.Fatalf("suspended orchestrator Ready = %+v, want False/Suspended", c)
+	}
+	resumed, err := srv.ResumeAgent(ctx, &v1alpha1.ResumeAgentRequest{Name: "orch-ready"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := findReady(resumed.GetStatus().GetConditions()); c == nil || c.GetStatus() != "True" || c.GetReason() != v1alpha1.ReasonTaskRunning {
+		t.Fatalf("running orchestrator Ready = %+v, want True/TaskRunning", c)
+	}
+	storedOrch, err := st.GetAgent(ctx, "default", "orch-ready")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := findReady(storedOrch.GetStatus().GetConditions()); c != nil {
+		t.Fatalf("Ready condition leaked into stored orchestrator agent: %+v", c)
+	}
+}
+
+func TestOrchestration_ForkTaskRejectsOversizedPayload(t *testing.T) {
+	ctx := t.Context()
+	srv, _, _ := newOrchestrationHarness(t, nil)
+
+	if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "src-size"},
+		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "ghcr.io/org/w@sha256:111"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := srv.ForkTask(ctx, &v1alpha1.ForkTaskRequest{
+		SourceTask: "src-size",
+		Name:       "dst-huge",
+		Goal:       &v1alpha1.Goal{Text: strings.Repeat("g", apivalidation.MaxTaskYAMLSize)},
+	})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("ForkTask(oversized goal) = %v, want InvalidArgument", err)
 	}
 }

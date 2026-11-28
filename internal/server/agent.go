@@ -234,15 +234,11 @@ func (s *Server) ResumeAgent(ctx context.Context, req *v1alpha1.ResumeAgentReque
 	}
 
 	if agent.GetSpec().GetOrchestrator() != nil {
-		ws, err := s.fetchAgentWorkspace(ctx, atespace, agent)
-		if err != nil {
-			return nil, err
-		}
 		orchGW, err := s.fetchOrchestratorGateway(ctx, atespace, agent)
 		if err != nil {
 			return nil, err
 		}
-		if err := s.agents.ResumeOrchestrator(ctx, agent, ws, orchGW); err != nil {
+		if err := s.agents.ResumeOrchestrator(ctx, agent, orchGW); err != nil {
 			return nil, substrateError(err, "resuming agent orchestrator on substrate")
 		}
 	}
@@ -370,15 +366,17 @@ func (s *Server) ExpireAgent(ctx context.Context, atespace, name string) error {
 	if err := s.suspendAgentOrchestrator(ctx, atespace, agent); err != nil {
 		return err
 	}
+	// Suspend member tasks BEFORE persisting BudgetExceeded on the Agent so a
+	// partial transient failure retries cleanly on the next BudgetEnforcer sweep.
+	if err := s.suspendAgentMemberTasks(ctx, atespace, agent, true); err != nil {
+		return err
+	}
 	if agent.Status == nil {
 		agent.Status = &v1alpha1.AgentStatus{}
 	}
 	msg := fmt.Sprintf("Agent wall-clock budget deadline %s exceeded", deadline.AsTime().UTC().Format(time.RFC3339))
 	agent.Status.Conditions = controller.SetCondition(agent.Status.Conditions, v1alpha1.ConditionBudget, "False", v1alpha1.ReasonBudgetExceeded, msg, now)
-	if err := s.updateAgent(ctx, atespace, name, agent.Status); err != nil {
-		return err
-	}
-	return s.suspendAgentMemberTasks(ctx, atespace, agent, true)
+	return s.updateAgent(ctx, atespace, name, agent.Status)
 }
 
 // ExpireTask suspends a Task whose budget_deadline has passed and persists
@@ -394,9 +392,9 @@ func (s *Server) ExpireTask(ctx context.Context, atespace, name string) error {
 		return err
 	}
 
-	var agentUnlock func()
-	if agentName := peek.GetSpec().GetAgent(); agentName != "" {
-		agentUnlock, err = s.locker.Lock(ctx, "agent", atespace, agentName)
+	peekAgent := peek.GetSpec().GetAgent()
+	if peekAgent != "" {
+		agentUnlock, err := s.locker.Lock(ctx, "agent", atespace, peekAgent)
 		if err != nil {
 			return err
 		}
@@ -416,6 +414,10 @@ func (s *Server) ExpireTask(ctx context.Context, atespace, name string) error {
 	if err != nil {
 		return err
 	}
+	// Guard against delete+recreate TOCTOU between unlocked peek and task lock.
+	if task.GetSpec().GetAgent() != peekAgent {
+		return status.Errorf(codes.Aborted, "task %q agent binding changed concurrently; retry", name)
+	}
 	deadline := task.GetStatus().GetBudgetDeadline()
 	if deadline == nil || controller.IsBudgetExceeded(task.GetStatus().GetConditions()) {
 		return nil
@@ -425,22 +427,17 @@ func (s *Server) ExpireTask(ctx context.Context, atespace, name string) error {
 		return nil
 	}
 
-	var workerProfile *v1alpha1.Profile
-	if agentName := task.GetSpec().GetAgent(); agentName != "" {
-		if ag, agErr := s.store.GetAgent(ctx, atespace, agentName); agErr == nil {
-			workerProfile = ag.GetSpec().GetWorkerProfile()
+	// Suspend the live actor directly without requiring Workspace/template
+	// synthesis so budget expiry still succeeds even if the Workspace was
+	// deleted after task creation.
+	actor, err := s.substrate.GetActor(ctx, atespace, name)
+	if err != nil && status.Code(err) != codes.NotFound {
+		return fmt.Errorf("checking task actor %s/%s for budget expiry: %w", atespace, name, err)
+	}
+	if actor != nil && isActiveActorState(actor.GetStatus().GetState()) {
+		if err := s.substrate.SuspendActor(ctx, atespace, name); err != nil {
+			return fmt.Errorf("suspending expired task actor %s/%s: %w", atespace, name, err)
 		}
-	}
-	ws, err := s.fetchWorkspace(ctx, atespace, task)
-	if err != nil {
-		return err
-	}
-	gw, err := s.fetchGateway(ctx, atespace, task)
-	if err != nil {
-		return err
-	}
-	if err := s.taskManager.SuspendWithFallbackProfile(ctx, task, ws, gw, workerProfile); err != nil {
-		return err
 	}
 	if task.Status == nil {
 		task.Status = &v1alpha1.TaskStatus{}
@@ -485,9 +482,9 @@ func storedAgentStatus(st *v1alpha1.AgentStatus) *v1alpha1.AgentStatus {
 }
 
 // applyAgentStatus overlays live Substrate metadata (orchestrator_actor,
-// orchestrator_actor_uid, orchestrator_state, active_tasks) onto agent on read.
-// It uses only Substrate Control API GetActor reads and never hits atenet-router
-// (zero spurious actor wakes).
+// orchestrator_actor_uid, orchestrator_state, active_tasks, and Ready condition)
+// onto agent on read. It uses only Substrate Control API GetActor reads and
+// never hits atenet-router (zero spurious actor wakes).
 func (s *Server) applyAgentStatus(ctx context.Context, agent *v1alpha1.Agent) {
 	if agent.Status == nil {
 		agent.Status = &v1alpha1.AgentStatus{}
@@ -495,32 +492,84 @@ func (s *Server) applyAgentStatus(ctx context.Context, agent *v1alpha1.Agent) {
 	atespace := agent.GetMetadata().GetAtespace()
 	agentName := agent.GetMetadata().GetName()
 
-	// 1. Live active member task count (bounded concurrent GetActor).
-	active, err := s.countActiveTasksForAgent(ctx, atespace, agentName, "")
+	// 1. Live active member task count (best-effort on read path).
+	active, err := s.countActiveTasksForAgent(ctx, atespace, agentName, "", false)
 	if err != nil {
 		slog.Warn("could not count active tasks for agent", "atespace", atespace, "agent", agentName, "error", err)
 	} else {
 		agent.Status.ActiveTasks = int32(active)
 	}
 
-	// 2. Live sibling orchestrator Actor status (if configured).
+	// 2. Live sibling orchestrator Actor status and symmetric Ready condition.
 	agent.Status.OrchestratorActor = ""
 	agent.Status.OrchestratorActorUid = ""
 	agent.Status.OrchestratorState = v1alpha1.TaskState_TASK_STATE_UNSPECIFIED
+
+	terminating := agent.GetMetadata().GetDeleteTime() != nil
 	if agent.GetSpec().GetOrchestrator() == nil || agent.GetMetadata().GetUid() == "" {
+		switch {
+		case terminating:
+			setAgentReady(agent, "False", v1alpha1.ReasonTerminating, "Agent is being deleted")
+		case controller.IsBudgetExceeded(agent.Status.Conditions):
+			setAgentReady(agent, "False", v1alpha1.ReasonBudgetExceeded, "Agent budget exceeded")
+		default:
+			setAgentReady(agent, "True", "Ready", "Agent envelope ready (external orchestrator mode)")
+		}
 		return
 	}
 	actorName := controller.AgentActorName(agent.GetMetadata().GetUid())
 	agent.Status.OrchestratorActor = actorName
 	actor, err := s.substrate.GetActor(ctx, atespace, actorName)
 	if err != nil {
-		if status.Code(err) != codes.NotFound {
-			slog.Warn("could not read agent orchestrator actor", "atespace", atespace, "agent", agentName, "actor", actorName, "error", err)
+		if status.Code(err) == codes.NotFound {
+			if terminating {
+				setAgentReady(agent, "False", v1alpha1.ReasonTerminating, "Agent is being deleted")
+			} else {
+				setAgentReady(agent, "False", v1alpha1.ReasonActorNotFound, "Orchestrator actor no longer exists on Substrate")
+			}
+			return
+		}
+		slog.Warn("could not read agent orchestrator actor", "atespace", atespace, "agent", agentName, "actor", actorName, "error", err)
+		if terminating {
+			setAgentReady(agent, "False", v1alpha1.ReasonTerminating, "Agent is being deleted")
 		}
 		return
 	}
 	agent.Status.OrchestratorActorUid = actor.GetMetadata().GetUid()
-	agent.Status.OrchestratorState, _ = actorTaskState(actor.GetStatus().GetState())
+	state, readyReason := actorTaskState(actor.GetStatus().GetState())
+	agent.Status.OrchestratorState = state
+	switch {
+	case terminating:
+		setAgentReady(agent, "False", v1alpha1.ReasonTerminating, "Agent is being deleted")
+	case controller.IsBudgetExceeded(agent.Status.Conditions):
+		setAgentReady(agent, "False", v1alpha1.ReasonBudgetExceeded, "Agent budget exceeded")
+	case readyReason == v1alpha1.ReasonTaskRunning:
+		setAgentReady(agent, "True", v1alpha1.ReasonTaskRunning, "Agent orchestrator actor is running")
+	case readyReason == v1alpha1.ReasonUnknown:
+		setAgentReady(agent, "Unknown", v1alpha1.ReasonUnknown, "Orchestrator actor is in state "+actor.GetStatus().GetState().String())
+	default:
+		setAgentReady(agent, "False", readyReason, "Orchestrator actor is "+readyReason)
+	}
+}
+
+func setAgentReady(agent *v1alpha1.Agent, condStatus, reason, message string) {
+	for _, c := range agent.Status.Conditions {
+		if c.GetType() != v1alpha1.ConditionReady {
+			continue
+		}
+		if c.Status != condStatus || c.Reason != reason || c.Message != message {
+			c.Status, c.Reason, c.Message = condStatus, reason, message
+			c.UpdateTime = timestamppb.Now()
+		}
+		return
+	}
+	agent.Status.Conditions = append(agent.Status.Conditions, &v1alpha1.Condition{
+		Type:       v1alpha1.ConditionReady,
+		Status:     condStatus,
+		Reason:     reason,
+		Message:    message,
+		UpdateTime: timestamppb.Now(),
+	})
 }
 
 func isActiveTaskState(state v1alpha1.TaskState) bool {
@@ -542,8 +591,10 @@ func isActiveActorState(state ateapipb.ActorState) bool {
 
 // countActiveTasksForAgent counts live active member tasks belonging to
 // agentName, optionally skipping excludeTaskName (used by ResumeTask so a
-// running task does not count against itself).
-func (s *Server) countActiveTasksForAgent(ctx context.Context, atespace, agentName, excludeTaskName string) (int, error) {
+// running task does not count against itself). When failClosed is true, any
+// non-NotFound Substrate GetActor error is returned instead of silently
+// treating the task as inactive.
+func (s *Server) countActiveTasksForAgent(ctx context.Context, atespace, agentName, excludeTaskName string, failClosed bool) (int, error) {
 	members, err := s.listAllStoredTasks(ctx, atespace, store.TaskFilter{Agent: agentName})
 	if err != nil {
 		return 0, err
@@ -562,6 +613,12 @@ func (s *Server) countActiveTasksForAgent(ctx context.Context, atespace, agentNa
 	actors := s.fetchActorsBounded(ctx, filtered)
 	active := 0
 	for i := range filtered {
+		if actors[i].err != nil {
+			if failClosed {
+				return 0, fmt.Errorf("reading actor for member task %q: %w", filtered[i].GetMetadata().GetName(), actors[i].err)
+			}
+			continue
+		}
 		if actors[i].actor != nil && isActiveActorState(actors[i].actor.GetStatus().GetState()) {
 			active++
 		}
@@ -574,28 +631,34 @@ type actorLookupResult struct {
 	err   error
 }
 
-// fetchActorsBounded resolves Substrate actors for tasks via per-task GetActor
-// calls bounded to maxActorStatusConcurrency goroutines (#520).
+// fetchActorsBounded resolves Substrate actors for tasks via a bounded worker
+// pool of at most min(maxActorStatusConcurrency, len(tasks)) goroutines (#520).
 func (s *Server) fetchActorsBounded(ctx context.Context, tasks []*v1alpha1.Task) []actorLookupResult {
 	results := make([]actorLookupResult, len(tasks))
 	if len(tasks) == 0 {
 		return results
 	}
-	sem := make(chan struct{}, maxActorStatusConcurrency)
-	var wg sync.WaitGroup
-	for i, t := range tasks {
-		wg.Add(1)
-		go func(idx int, task *v1alpha1.Task) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
+	workers := min(maxActorStatusConcurrency, len(tasks))
+	jobs := make(chan int, len(tasks))
+	for i := range tasks {
+		jobs <- i
+	}
+	close(jobs)
 
-			actor, err := s.substrate.GetActor(ctx, task.GetMetadata().GetAtespace(), task.GetMetadata().GetName())
-			if status.Code(err) == codes.NotFound {
-				actor, err = nil, nil
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				t := tasks[idx]
+				actor, err := s.substrate.GetActor(ctx, t.GetMetadata().GetAtespace(), t.GetMetadata().GetName())
+				if status.Code(err) == codes.NotFound {
+					actor, err = nil, nil
+				}
+				results[idx] = actorLookupResult{actor: actor, err: err}
 			}
-			results[idx] = actorLookupResult{actor: actor, err: err}
-		}(i, t)
+		}()
 	}
 	wg.Wait()
 	return results
@@ -648,6 +711,11 @@ func (s *Server) suspendAgentMemberTasks(ctx context.Context, atespace string, a
 
 	for i, member := range members {
 		mName := member.GetMetadata().GetName()
+		if actors[i].err != nil {
+			// Fail closed on transient Substrate GetActor errors so SuspendAgent
+			// and ExpireAgent never silently leave a running member task behind.
+			return substrateError(actors[i].err, fmt.Sprintf("checking actor state for member task %q", mName))
+		}
 		isActive := actors[i].actor != nil && isActiveActorState(actors[i].actor.GetStatus().GetState())
 		if !isActive && (!markBudgetExceeded || controller.IsBudgetExceeded(member.GetStatus().GetConditions())) {
 			continue
@@ -666,19 +734,28 @@ func (s *Server) suspendAgentMemberTasks(ctx context.Context, atespace string, a
 			return status.Errorf(codes.Internal, "getting member task %q: %v", mName, getErr)
 		}
 		if isActive {
-			ws, wsErr := s.fetchWorkspace(ctx, atespace, liveTask)
-			if wsErr != nil {
-				tUnlock()
-				return wsErr
-			}
-			gw, gwErr := s.fetchGateway(ctx, atespace, liveTask)
-			if gwErr != nil {
-				tUnlock()
-				return gwErr
-			}
-			if err := s.taskManager.SuspendWithFallbackProfile(ctx, liveTask, ws, gw, workerProfile); err != nil {
-				tUnlock()
-				return substrateError(err, fmt.Sprintf("suspending member task %q on substrate", mName))
+			if markBudgetExceeded {
+				// Suspend directly on Substrate so budget enforcement still
+				// succeeds even if the Workspace was deleted post-creation.
+				if err := s.substrate.SuspendActor(ctx, atespace, mName); err != nil {
+					tUnlock()
+					return substrateError(err, fmt.Sprintf("suspending member task %q on substrate", mName))
+				}
+			} else {
+				ws, wsErr := s.fetchWorkspace(ctx, atespace, liveTask)
+				if wsErr != nil {
+					tUnlock()
+					return wsErr
+				}
+				gw, gwErr := s.fetchGateway(ctx, atespace, liveTask)
+				if gwErr != nil {
+					tUnlock()
+					return gwErr
+				}
+				if err := s.taskManager.SuspendWithFallbackProfile(ctx, liveTask, ws, gw, workerProfile); err != nil {
+					tUnlock()
+					return substrateError(err, fmt.Sprintf("suspending member task %q on substrate", mName))
+				}
 			}
 		}
 		if markBudgetExceeded {
@@ -766,14 +843,14 @@ func (s *Server) validateTaskGatewayAgainstAgent(ctx context.Context, atespace s
 		// Explicit default-deny: omitting spec.gateway grants ZERO egress.
 		return nil, nil
 	}
-	taskGW, err := s.store.GetGateway(ctx, atespace, taskGWName)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil, status.Errorf(codes.FailedPrecondition, "gateway %q not found in atespace %q", taskGWName, atespace)
-	}
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "getting gateway %q: %v", taskGWName, err)
-	}
 	if agent == nil {
+		taskGW, err := s.store.GetGateway(ctx, atespace, taskGWName)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, status.Errorf(codes.FailedPrecondition, "gateway %q not found in atespace %q", taskGWName, atespace)
+		}
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "getting gateway %q: %v", taskGWName, err)
+		}
 		return taskGW, nil
 	}
 
@@ -791,9 +868,17 @@ func (s *Server) validateTaskGatewayAgainstAgent(ctx context.Context, atespace s
 		return nil, status.Errorf(codes.Internal, "getting ceiling gateway %q: %v", ceilingName, err)
 	}
 
-	// O(1) fast path when the child binds the exact same ceiling gateway.
+	// O(1) single-read fast path when the child binds the exact ceiling gateway.
 	if taskGWName == ceilingName {
-		return taskGW, nil
+		return ceilingGW, nil
+	}
+
+	taskGW, err := s.store.GetGateway(ctx, atespace, taskGWName)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, status.Errorf(codes.FailedPrecondition, "gateway %q not found in atespace %q", taskGWName, atespace)
+	}
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "getting gateway %q: %v", taskGWName, err)
 	}
 	if err := gatewaypolicy.ValidateSubset(ceilingGW.GetSpec().GetEgress(), taskGW.GetSpec().GetEgress()); err != nil {
 		return nil, status.Errorf(codes.PermissionDenied, "gateway %q exceeds agent %q ceiling gateway %q: %v", taskGWName, agentName, ceilingName, err)
@@ -886,21 +971,6 @@ func sortTasksBottomUp(tasks []*v1alpha1.Task) []*v1alpha1.Task {
 		return ni < nj
 	})
 	return out
-}
-
-func (s *Server) fetchAgentWorkspace(ctx context.Context, atespace string, agent *v1alpha1.Agent) (*v1alpha1.Workspace, error) {
-	name := agent.GetSpec().GetWorkspace().GetName()
-	if name == "" {
-		return nil, nil
-	}
-	ws, err := s.store.GetWorkspace(ctx, atespace, name)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "getting workspace %q: %v", name, err)
-	}
-	return ws, nil
 }
 
 func (s *Server) fetchOrchestratorGateway(ctx context.Context, atespace string, agent *v1alpha1.Agent) (*v1alpha1.Gateway, error) {

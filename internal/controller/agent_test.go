@@ -131,7 +131,7 @@ func TestAgentManager_OrchestratorLifecycleAndRollback(t *testing.T) {
 		t.Fatal("expected orchestrator EgressPolicy to be bound")
 	}
 
-	if err := mgr.ResumeOrchestrator(ctx, agent, nil, gw); err != nil {
+	if err := mgr.ResumeOrchestrator(ctx, agent, gw); err != nil {
 		t.Fatalf("ResumeOrchestrator: %v", err)
 	}
 	a, _ = sub.Actor("default", actorName)
@@ -156,5 +156,109 @@ func TestAgentManager_OrchestratorLifecycleAndRollback(t *testing.T) {
 	}
 	if _, exists := sub.Actor("default", actorName); exists {
 		t.Fatal("expected orchestrator actor to be deleted")
+	}
+}
+
+func TestAgentManager_ResumeOrchestratorDoesNotLeakWorkspace(t *testing.T) {
+	ctx := t.Context()
+	sub := substratetest.NewServer(t)
+
+	var pushedBody atomic.Value
+	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == v1alpha1.RunnerTaskPath:
+			b, _ := io.ReadAll(r.Body)
+			pushedBody.Store(string(b))
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.Path == "/readyz":
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer router.Close()
+
+	mgr := controller.NewAgentManager(sub.Client(), lock.NewMemoryLocker(), controller.AgentManagerOptions{
+		RouterURL:             router.URL,
+		WorkspaceReadyTimeout: 2 * time.Second,
+		HTTPClient:            router.Client(),
+	})
+
+	agent := &v1alpha1.Agent{
+		Metadata: &v1alpha1.ObjectMeta{
+			Name:     "isolated-orch",
+			Atespace: "default",
+			Uid:      "agent-uid-iso",
+		},
+		Spec: &v1alpha1.AgentSpec{
+			Workspace: &v1alpha1.WorkspaceRef{Name: "untrusted-ws", Path: "/work"},
+			Orchestrator: &v1alpha1.AgentOrchestratorSpec{
+				Profile:  &v1alpha1.Profile{Image: "ghcr.io/org/orch@sha256:111"},
+				Commands: []string{"/bin/orch"},
+				Goal:     &v1alpha1.Goal{Text: "Plan work without untrusted repo"},
+			},
+		},
+	}
+
+	if _, err := mgr.CreateOrchestrator(ctx, agent, nil); err != nil {
+		t.Fatalf("CreateOrchestrator: %v", err)
+	}
+	if err := mgr.ResumeOrchestrator(ctx, agent, nil); err != nil {
+		t.Fatalf("ResumeOrchestrator: %v", err)
+	}
+	body, _ := pushedBody.Load().(string)
+	if !strings.Contains(body, "Plan work without untrusted repo") {
+		t.Fatalf("pushed orchestrator payload missing goal:\n%s", body)
+	}
+	for _, forbidden := range []string{"untrusted-ws", "workspace:", "kind: Workspace"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("orchestrator launch payload leaked worker workspace (%q):\n%s", forbidden, body)
+		}
+	}
+}
+
+func TestAgentManager_ResumeOrchestratorSurfacesSetupFailed(t *testing.T) {
+	ctx := t.Context()
+	sub := substratetest.NewServer(t)
+
+	router := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == v1alpha1.RunnerTaskPath:
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.Path == "/readyz":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("binary not found"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer router.Close()
+
+	mgr := controller.NewAgentManager(sub.Client(), lock.NewMemoryLocker(), controller.AgentManagerOptions{
+		RouterURL:             router.URL,
+		WorkspaceReadyTimeout: 5 * time.Second,
+		HTTPClient:            router.Client(),
+	})
+
+	agent := &v1alpha1.Agent{
+		Metadata: &v1alpha1.ObjectMeta{
+			Name:     "failing-orch",
+			Atespace: "default",
+			Uid:      "agent-uid-fail",
+		},
+		Spec: &v1alpha1.AgentSpec{
+			Orchestrator: &v1alpha1.AgentOrchestratorSpec{
+				Profile:  &v1alpha1.Profile{Image: "ghcr.io/org/orch@sha256:111"},
+				Commands: []string{"/bin/missing"},
+			},
+		},
+	}
+
+	if _, err := mgr.CreateOrchestrator(ctx, agent, nil); err != nil {
+		t.Fatalf("CreateOrchestrator: %v", err)
+	}
+	err := mgr.ResumeOrchestrator(ctx, agent, nil)
+	if err == nil || !strings.Contains(err.Error(), "binary not found") {
+		t.Fatalf("ResumeOrchestrator = %v, want error containing %q", err, "binary not found")
 	}
 }

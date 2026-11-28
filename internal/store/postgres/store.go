@@ -451,9 +451,19 @@ func (s *Store) UpdateTaskStatus(ctx context.Context, atespace, name string, sta
 	})
 }
 
-// DeleteTask removes a task. Deleting a missing task is not an error.
+// DeleteTask removes a task and any leftover internal fork tag mapping.
+// Deleting a missing task is not an error.
 func (s *Store) DeleteTask(ctx context.Context, atespace, name string) error {
-	return s.delete(ctx, tasksTable, atespace, name)
+	atespace = defaultAtespace(atespace)
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `DELETE FROM task_fork_tags WHERE atespace = $1 AND task_name = $2`, atespace, name); err != nil {
+			return fmt.Errorf("deleting task fork tag: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM tasks WHERE atespace = $1 AND name = $2`, atespace, name); err != nil {
+			return fmt.Errorf("deleting tasks: %w", err)
+		}
+		return nil
+	})
 }
 
 // --- Workspaces ---

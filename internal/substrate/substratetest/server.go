@@ -36,6 +36,7 @@ type Errors struct {
 	CreateAtespace     error
 	CreateTemplate     error
 	CreateActor        error
+	GetActor           error
 	CreateEgressPolicy error
 	SuspendActor       error
 	ResumeActor        error
@@ -413,6 +414,9 @@ func (s *Server) CreateActorEgressPolicy(_ context.Context, req *ateapipb.Create
 func (s *Server) GetActor(_ context.Context, req *ateapipb.GetActorRequest) (*ateapipb.Actor, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.errs.GetActor != nil {
+		return nil, s.errs.GetActor
+	}
 	actor, err := s.lookupActor(req.GetActor())
 	if err != nil {
 		return nil, err

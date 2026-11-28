@@ -290,7 +290,9 @@ func (s *MemoryStore) UpdateTaskStatus(ctx context.Context, atespace, name strin
 func (s *MemoryStore) DeleteTask(ctx context.Context, atespace, name string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.tasks, taskKey(atespace, name))
+	key := taskKey(atespace, name)
+	delete(s.tasks, key)
+	delete(s.forkTags, key)
 	return nil
 }
 

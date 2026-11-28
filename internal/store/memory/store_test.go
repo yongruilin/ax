@@ -296,4 +296,20 @@ func TestTaskForkTags(t *testing.T) {
 	if _, err := s.GetTaskForkTag(ctx, "default", "child"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("GetTaskForkTag(after delete) = %v, want ErrNotFound", err)
 	}
+
+	// DeleteTask must also clean up any leftover task_fork_tags entry.
+	if err := s.SaveTask(ctx, &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "child-with-tag", Atespace: "default"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveTaskForkTag(ctx, "default", "child-with-tag", "ax-fork-fedcba9876543210"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteTask(ctx, "default", "child-with-tag"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetTaskForkTag(ctx, "default", "child-with-tag"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetTaskForkTag(after DeleteTask) = %v, want ErrNotFound", err)
+	}
 }

@@ -547,6 +547,11 @@ func (s *Server) ResumeTask(ctx context.Context, req *v1alpha1.ResumeTaskRequest
 	}
 	defer unlock()
 
+	// Guard against delete+recreate TOCTOU between unlocked peek and task lock.
+	if task.GetSpec().GetAgent() != agentName {
+		return nil, status.Errorf(codes.Aborted, "task %q agent binding changed concurrently; retry", req.Name)
+	}
+
 	if task.Status == nil {
 		task.Status = &v1alpha1.TaskStatus{}
 	}
@@ -575,12 +580,13 @@ func (s *Server) ResumeTask(ctx context.Context, req *v1alpha1.ResumeTaskRequest
 		if err := s.checkAgentBudgetLocked(ctx, agent); err != nil {
 			return nil, err
 		}
-		// Enforce Agent max_concurrent_tasks imperatively; return ResourceExhausted
-		// directly (never routed through substrateError / recordFailure).
+		// Enforce Agent max_concurrent_tasks imperatively; fail closed on
+		// Substrate GetActor errors, and return ResourceExhausted directly when
+		// at capacity (never routed through substrateError / recordFailure).
 		if maxConc := agent.GetSpec().GetBudget().GetMaxConcurrentTasks(); maxConc > 0 {
-			activeOthers, err := s.countActiveTasksForAgent(ctx, atespace, agentName, req.Name)
+			activeOthers, err := s.countActiveTasksForAgent(ctx, atespace, agentName, req.Name, true)
 			if err != nil {
-				return nil, status.Errorf(codes.Internal, "counting active tasks for agent %q: %v", agentName, err)
+				return nil, substrateError(err, "counting active tasks for agent "+agentName)
 			}
 			if activeOthers >= int(maxConc) {
 				return nil, status.Errorf(codes.ResourceExhausted, "agent %q concurrency limit reached (%d/%d active tasks)", agentName, activeOthers, maxConc)

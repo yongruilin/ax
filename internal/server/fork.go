@@ -92,6 +92,10 @@ func (s *Server) ForkTask(ctx context.Context, req *v1alpha1.ForkTaskRequest) (*
 		}
 		return nil, status.Errorf(codes.Internal, "getting source task %q: %v", srcName, err)
 	}
+	// Guard against delete+recreate TOCTOU between unlocked peek and task lock.
+	if src.GetSpec().GetAgent() != agentName {
+		return nil, status.Errorf(codes.Aborted, "source task %q agent binding changed concurrently; retry", srcName)
+	}
 	if src.GetMetadata().GetDeleteTime() != nil {
 		return nil, status.Errorf(codes.FailedPrecondition, "source task %q is being deleted", srcName)
 	}
@@ -143,6 +147,9 @@ func (s *Server) ForkTask(ctx context.Context, req *v1alpha1.ForkTaskRequest) (*
 	}
 	if dst.Spec.SessionId == "" {
 		dst.Spec.SessionId = dst.Metadata.Uid
+	}
+	if err := apivalidation.ValidateTaskSize(dst); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
 	// Validate Gateway (respecting clear_gateway zero-egress and Agent ceiling).

@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"google.golang.org/protobuf/encoding/protojson"
+	"gopkg.in/yaml.v3"
 	"k8s.io/apimachinery/pkg/api/operation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 )
@@ -128,6 +129,9 @@ func validateOrchestrator(orch *v1alpha1.AgentOrchestratorSpec) error {
 		if e.GetName() == "" {
 			return fmt.Errorf("spec.orchestrator.env[%d].name: must not be empty", i)
 		}
+		if len(e.GetValue()) > MaxEnvValueSize {
+			return fmt.Errorf("spec.orchestrator.env[%d].value: %d bytes exceeds the limit of %d bytes", i, len(e.GetValue()), MaxEnvValueSize)
+		}
 	}
 	if cfg := orch.GetConfig(); cfg != nil {
 		data, err := protojson.Marshal(cfg)
@@ -137,6 +141,23 @@ func validateOrchestrator(orch *v1alpha1.AgentOrchestratorSpec) error {
 		if len(data) > MaxTaskConfigSize {
 			return fmt.Errorf("spec.orchestrator.config: %d bytes exceeds the limit of %d bytes", len(data), MaxTaskConfigSize)
 		}
+	}
+	// Check that the orchestrator launch spec fits within MaxTaskYAMLSize.
+	synth := &v1alpha1.Task{
+		Spec: &v1alpha1.TaskSpec{
+			Profile:  orch.GetProfile(),
+			Commands: orch.GetCommands(),
+			Env:      orch.GetEnv(),
+			Goal:     orch.GetGoal(),
+			Config:   orch.GetConfig(),
+		},
+	}
+	data, err := yaml.Marshal(synth)
+	if err != nil {
+		return fmt.Errorf("encoding spec.orchestrator: %w", err)
+	}
+	if len(data) > MaxTaskYAMLSize {
+		return fmt.Errorf("spec.orchestrator: encoded launch configuration is %d bytes, which exceeds the limit of %d bytes", len(data), MaxTaskYAMLSize)
 	}
 	return nil
 }

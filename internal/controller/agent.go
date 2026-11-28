@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/ax/internal/apivalidation"
@@ -57,7 +58,6 @@ type AgentManagerOptions struct {
 // under the Agent lock; it runs no reconcile loop.
 type AgentManager struct {
 	client                *substrate.Client
-	locker                lock.Locker
 	httpClient            *http.Client
 	RouterURL             string
 	RunnerVolumeImage     string
@@ -87,7 +87,6 @@ func NewAgentManager(client *substrate.Client, locker lock.Locker, opts ...Agent
 	}
 	return &AgentManager{
 		client:                client,
-		locker:                locker,
 		httpClient:            httpClient,
 		RouterURL:             opt.RouterURL,
 		RunnerVolumeImage:     opt.RunnerVolumeImage,
@@ -149,8 +148,9 @@ func (m *AgentManager) SuspendOrchestrator(ctx context.Context, agent *v1alpha1.
 }
 
 // ResumeOrchestrator resumes the sibling orchestrator Actor and pushes its
-// runtime configuration to the runner through atenet-router.
-func (m *AgentManager) ResumeOrchestrator(ctx context.Context, agent *v1alpha1.Agent, ws *v1alpha1.Workspace, orchGW *v1alpha1.Gateway) error {
+// runtime configuration to the runner through atenet-router. The orchestrator
+// never mounts or runs the worker Workspace (strict privilege separation).
+func (m *AgentManager) ResumeOrchestrator(ctx context.Context, agent *v1alpha1.Agent, orchGW *v1alpha1.Gateway) error {
 	orch := agent.GetSpec().GetOrchestrator()
 	if orch == nil {
 		return nil
@@ -172,7 +172,7 @@ func (m *AgentManager) ResumeOrchestrator(ctx context.Context, agent *v1alpha1.A
 	}
 
 	synthTask := orchestratorPushTask(agent, actorName)
-	body, err := taskPushBody(synthTask, ws)
+	body, err := taskPushBody(synthTask, nil)
 	if err != nil {
 		return fmt.Errorf("encoding orchestrator spec: %w", err)
 	}
@@ -187,7 +187,10 @@ func (m *AgentManager) ResumeOrchestrator(ctx context.Context, agent *v1alpha1.A
 	case err != nil:
 		return fmt.Errorf("orchestrator runner at %s did not accept spec within %s: %w", workerIP, m.WorkspaceReadyTimeout, err)
 	default:
-		_ = waitWorkspaceReady(pollCtx, m.httpClient, m.RouterURL, atespace, actorName, workspaceReadyPollInterval)
+		if waitErr := waitWorkspaceReady(pollCtx, m.httpClient, m.RouterURL, atespace, actorName, workspaceReadyPollInterval); errors.Is(waitErr, errSetupFailed) {
+			reason := strings.TrimPrefix(waitErr.Error(), errSetupFailed.Error()+": ")
+			return fmt.Errorf("starting orchestrator: %s", reason)
+		}
 	}
 	return nil
 }
@@ -252,10 +255,6 @@ func (m *AgentManager) rollbackOrchestratorActor(ctx context.Context, atespace, 
 
 func orchestratorPushTask(agent *v1alpha1.Agent, actorName string) *v1alpha1.Task {
 	orch := agent.GetSpec().GetOrchestrator()
-	var wsRef *v1alpha1.WorkspaceRef
-	if agent.GetSpec().GetWorkspace() != nil {
-		wsRef = proto.Clone(agent.GetSpec().GetWorkspace()).(*v1alpha1.WorkspaceRef)
-	}
 	var goal *v1alpha1.Goal
 	if orch.GetGoal() != nil {
 		goal = proto.Clone(orch.GetGoal()).(*v1alpha1.Goal)
@@ -276,7 +275,6 @@ func orchestratorPushTask(agent *v1alpha1.Agent, actorName string) *v1alpha1.Tas
 			Profile:   proto.Clone(orch.GetProfile()).(*v1alpha1.Profile),
 			Commands:  slices.Clone(orch.GetCommands()),
 			Env:       env,
-			Workspace: wsRef,
 			Goal:      goal,
 			Config:    orch.GetConfig(),
 			Agent:     agent.GetMetadata().GetName(),
