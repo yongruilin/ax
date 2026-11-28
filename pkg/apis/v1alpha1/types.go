@@ -33,12 +33,13 @@ const (
 	KindWorkspace = "Workspace"
 	KindModel     = "Model"
 	KindGateway   = "Gateway"
+	KindAgent     = "Agent"
 
 	DefaultAtespace        = "default"
 	DefaultSystemNamespace = "ax-system"
 )
 
-// Condition types reported on Task status.
+// Condition types reported on Task and Agent status.
 const (
 	// ConditionReady reports whether the task as a whole is ready to do work:
 	// its actor is running and the workspace inside it has finished setting up.
@@ -46,6 +47,10 @@ const (
 	// ConditionWorkspaceReady reports whether the workspace inside the actor has
 	// finished setting up.
 	ConditionWorkspaceReady = "WorkspaceReady"
+	// ConditionBudget reports whether the resource is within its platform-enforced
+	// budget. Status is "False" with Reason "BudgetExceeded" once the wall-clock
+	// deadline passes.
+	ConditionBudget = "Budget"
 )
 
 // TODO(jbd): ReasonAtespaceCreationFailed, ReasonActorNotFound,
@@ -84,6 +89,10 @@ const (
 	ReasonSetupComplete = "SetupComplete"
 	// ReasonInitializing: WorkspaceReady is False; setup is still running.
 	ReasonInitializing = "Initializing"
+
+	// ReasonBudgetExceeded: Budget is False; the wall-clock budget deadline passed
+	// and subsequent Create/Resume calls are rejected.
+	ReasonBudgetExceeded = "BudgetExceeded"
 )
 
 // Workspace lifecycle phases, condition types, and condition reasons reported
@@ -333,6 +342,9 @@ func (m *Model) UnmarshalYAML(n *yaml.Node) error { return unmarshalYAML(n, m, n
 
 func (g *Gateway) MarshalYAML() (any, error)        { return marshalYAML(g) }
 func (g *Gateway) UnmarshalYAML(n *yaml.Node) error { return unmarshalYAML(n, g, nil) }
+
+func (a *Agent) MarshalYAML() (any, error)        { return marshalYAML(a) }
+func (a *Agent) UnmarshalYAML(n *yaml.Node) error { return unmarshalYAML(n, a, nil) }
 
 // Workspace binding.
 //

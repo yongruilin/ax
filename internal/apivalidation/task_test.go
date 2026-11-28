@@ -18,9 +18,11 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/ax/internal/apivalidation"
 	"github.com/google/ax/pkg/apis/v1alpha1"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/structpb"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 )
@@ -217,5 +219,154 @@ func TestValidateTask_ReservedSetupActorPrefix(t *testing.T) {
 		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "us-docker.pkg.dev/p/img@sha256:abc"}},
 	}); err != nil {
 		t.Fatalf("ValidateTask(non-prefix occurrence) = %v, want nil", err)
+	}
+	if err := validateTask(&v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: apivalidation.AgentActorPrefix + "foo"},
+		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "us-docker.pkg.dev/p/img@sha256:abc"}},
+	}); err == nil || !strings.Contains(err.Error(), "reserved for agent orchestrator actors") {
+		t.Fatalf("ValidateTask(agent prefix) = %v, want reserved prefix error", err)
+	}
+	if err := validateTask(&v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: apivalidation.ForkTagPrefix + "foo"},
+		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "us-docker.pkg.dev/p/img@sha256:abc"}},
+	}); err == nil || !strings.Contains(err.Error(), "reserved for task fork tags") {
+		t.Fatalf("ValidateTask(fork prefix) = %v, want reserved prefix error", err)
+	}
+}
+
+func TestValidateTask_OrchestrationFields(t *testing.T) {
+	img := &v1alpha1.Profile{Image: "us-docker.pkg.dev/p/img@sha256:abc"}
+	tests := []struct {
+		name    string
+		task    *v1alpha1.Task
+		wantErr string
+	}{
+		{
+			name: "agent allows omitting profile and workspace",
+			task: &v1alpha1.Task{
+				Metadata: &v1alpha1.ObjectMeta{Name: "worker-1"},
+				Spec:     &v1alpha1.TaskSpec{Agent: "my-agent"},
+			},
+		},
+		{
+			name: "valid parent and wall-clock budget",
+			task: &v1alpha1.Task{
+				Metadata: &v1alpha1.ObjectMeta{Name: "child-1"},
+				Spec: &v1alpha1.TaskSpec{
+					Profile:    img,
+					ParentTask: "root-1",
+					Budget:     &v1alpha1.BudgetSpec{MaxWallClock: durationpb.New(5 * time.Minute)},
+				},
+			},
+		},
+		{
+			name: "self parent rejected",
+			task: &v1alpha1.Task{
+				Metadata: &v1alpha1.ObjectMeta{Name: "self-loop"},
+				Spec:     &v1alpha1.TaskSpec{Profile: img, ParentTask: "self-loop"},
+			},
+			wantErr: "cannot be its own parent",
+		},
+		{
+			name: "task budget rejects maxConcurrentTasks",
+			task: &v1alpha1.Task{
+				Metadata: &v1alpha1.ObjectMeta{Name: "t1"},
+				Spec: &v1alpha1.TaskSpec{
+					Profile: img,
+					Budget:  &v1alpha1.BudgetSpec{MaxConcurrentTasks: 2},
+				},
+			},
+			wantErr: "only valid on Agent",
+		},
+		{
+			name: "task budget rejects maxTasks",
+			task: &v1alpha1.Task{
+				Metadata: &v1alpha1.ObjectMeta{Name: "t2"},
+				Spec: &v1alpha1.TaskSpec{
+					Profile: img,
+					Budget:  &v1alpha1.BudgetSpec{MaxTasks: 5},
+				},
+			},
+			wantErr: "only valid on Agent",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateTask(tt.task)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("error = %v, want containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateForkTaskRequest(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name    string
+		req     *v1alpha1.ForkTaskRequest
+		wantErr string
+	}{
+		{
+			name: "valid clear gateway",
+			req:  &v1alpha1.ForkTaskRequest{SourceTask: "src", Name: "dst", ClearGateway: true},
+		},
+		{
+			name: "valid narrowed gateway",
+			req:  &v1alpha1.ForkTaskRequest{SourceTask: "src", Name: "dst", Gateway: &v1alpha1.GatewayRef{Name: "narrow-gw"}},
+		},
+		{
+			name:    "gateway and clearGateway mutually exclusive",
+			req:     &v1alpha1.ForkTaskRequest{SourceTask: "src", Name: "dst", Gateway: &v1alpha1.GatewayRef{Name: "gw"}, ClearGateway: true},
+			wantErr: "cannot be set together with clearGateway",
+		},
+		{
+			name:    "reserved fork prefix rejected",
+			req:     &v1alpha1.ForkTaskRequest{SourceTask: "src", Name: apivalidation.ForkTagPrefix + "x"},
+			wantErr: "reserved for task fork tags",
+		},
+		{
+			name:    "same source and destination rejected",
+			req:     &v1alpha1.ForkTaskRequest{SourceTask: "same", Name: "same"},
+			wantErr: "must differ from sourceTask",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := apivalidation.ValidateForkTaskRequest(ctx, tt.req).ToAggregate()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("error = %v, want containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateListTasksRequest(t *testing.T) {
+	ctx := context.Background()
+	if errs := apivalidation.ValidateListTasksRequest(ctx, &v1alpha1.ListTasksRequest{
+		Atespace:      "*",
+		Agent:         "agent-1",
+		ParentTask:    "parent-1",
+		SessionId:     "sess-1",
+		LabelSelector: map[string]string{"env": "prod"},
+	}); len(errs) != 0 {
+		t.Fatalf("valid ListTasksRequest returned errors: %v", errs)
+	}
+	if errs := apivalidation.ValidateListTasksRequest(ctx, &v1alpha1.ListTasksRequest{
+		LabelSelector: map[string]string{"": "val"},
+	}); len(errs) == 0 {
+		t.Fatal("empty label key: expected error")
 	}
 }

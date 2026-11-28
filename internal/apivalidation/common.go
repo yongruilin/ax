@@ -152,3 +152,69 @@ func validateGatewayRef(field string, ref *v1alpha1.GatewayRef) error {
 	}
 	return nil
 }
+
+func validateWorkspaceRef(field string, ref *v1alpha1.WorkspaceRef) error {
+	if ref == nil {
+		return nil
+	}
+	if ref.GetName() == "" {
+		return fmt.Errorf("%s: name is required", field)
+	}
+	if err := ValidateName(ref.GetName()); err != nil {
+		return fmt.Errorf("%s.name: invalid value %q: %w", field, ref.GetName(), err)
+	}
+	if p := ref.GetPath(); p != "" && p[0] != '/' {
+		return fmt.Errorf("%s: path %q must be absolute", field, p)
+	}
+	return nil
+}
+
+func validateBudget(field string, b *v1alpha1.BudgetSpec, allowAgentCaps bool) error {
+	if b == nil {
+		return nil
+	}
+	if d := b.GetMaxWallClock(); d != nil {
+		if err := d.CheckValid(); err != nil {
+			return fmt.Errorf("%s.maxWallClock: invalid duration: %w", field, err)
+		}
+		if d.AsDuration() <= 0 {
+			return fmt.Errorf("%s.maxWallClock: must be greater than zero", field)
+		}
+	}
+	if !allowAgentCaps {
+		if b.GetMaxConcurrentTasks() != 0 {
+			return fmt.Errorf("%s.maxConcurrentTasks: only valid on Agent", field)
+		}
+		if b.GetMaxTasks() != 0 {
+			return fmt.Errorf("%s.maxTasks: only valid on Agent", field)
+		}
+		return nil
+	}
+	if b.GetMaxConcurrentTasks() < 0 {
+		return fmt.Errorf("%s.maxConcurrentTasks: must be greater than or equal to 0", field)
+	}
+	if b.GetMaxTasks() < 0 {
+		return fmt.Errorf("%s.maxTasks: must be greater than or equal to 0", field)
+	}
+	return nil
+}
+
+const maxLabelEntries = 64
+
+func validateLabels(field string, labels map[string]string) error {
+	if len(labels) > maxLabelEntries {
+		return fmt.Errorf("%s: too many labels (%d exceeds limit %d)", field, len(labels), maxLabelEntries)
+	}
+	for k, v := range labels {
+		if k == "" {
+			return fmt.Errorf("%s: label key must not be empty", field)
+		}
+		if len(k) > 253 {
+			return fmt.Errorf("%s[%q]: key exceeds 253 characters", field, k)
+		}
+		if len(v) > 253 {
+			return fmt.Errorf("%s[%q]: value exceeds 253 characters", field, k)
+		}
+	}
+	return nil
+}

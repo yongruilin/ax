@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"gopkg.in/yaml.v3"
@@ -49,13 +50,16 @@ func fullTask() *v1alpha1.Task {
 					Limits: &v1alpha1.ResourceList{Cpu: "500m", Memory: "1Gi"},
 				},
 			},
-			Commands:  []string{"sh", "-c", "true"},
-			Env:       []*v1alpha1.EnvVar{{Name: "A", Value: "1"}},
-			Workspace: &v1alpha1.WorkspaceRef{Name: "ws", Path: "/workspace"},
-			Debug:     true,
-			Goal:      &v1alpha1.Goal{Text: "Run verification suite"},
-			Gateway:   &v1alpha1.GatewayRef{Name: "gw"},
-			SessionId: "sess-123",
+			Commands:   []string{"sh", "-c", "true"},
+			Env:        []*v1alpha1.EnvVar{{Name: "A", Value: "1"}},
+			Workspace:  &v1alpha1.WorkspaceRef{Name: "ws", Path: "/workspace"},
+			Debug:      true,
+			Goal:       &v1alpha1.Goal{Text: "Run verification suite"},
+			Gateway:    &v1alpha1.GatewayRef{Name: "gw"},
+			SessionId:  "sess-123",
+			Agent:      "my-agent",
+			ParentTask: "root-task",
+			Budget:     &v1alpha1.BudgetSpec{MaxWallClock: durationpb.New(15 * time.Minute)},
 		},
 		Status: &v1alpha1.TaskStatus{
 			Actor:    "actor-1",
@@ -72,7 +76,8 @@ func fullTask() *v1alpha1.Task {
 				Name:     "ax-3f9c1a2b5d7e9f01",
 				Atespace: "shared",
 			},
-			ResolvedArgv: []string{"sh", "-c", "true"},
+			ResolvedArgv:   []string{"sh", "-c", "true"},
+			BudgetDeadline: timestamppb.New(time.Date(2026, 9, 19, 12, 15, 0, 0, time.UTC)),
 		},
 	}
 }
@@ -122,7 +127,7 @@ func TestTask_RejectsRemovedAndDeferredFields(t *testing.T) {
 		{name: "spec_image", src: "kind: Task\nspec:\n  image: alpine\n", wantErr: "image"},
 		{name: "spec_command_singular", src: "kind: Task\nspec:\n  command:\n    - sh\n", wantErr: "command"},
 		{name: "spec_resources", src: "kind: Task\nspec:\n  resources:\n    limits:\n      cpu: 1\n", wantErr: "resources"},
-		{name: "spec_budget_deferred", src: "kind: Task\nspec:\n  budget:\n    maxWallclock: 60s\n", wantErr: "budget"},
+		{name: "spec_budget_misspelled", src: "kind: Task\nspec:\n  budget:\n    maxWallclock: 60s\n", wantErr: "maxWallclock"},
 		{name: "spec_parent_task_id_deferred", src: "kind: Task\nspec:\n  parentTaskId: p1\n", wantErr: "parentTaskId"},
 		{name: "spec_cascade_deferred", src: "kind: Task\nspec:\n  cascadeOnParentDelete: true\n", wantErr: "cascadeOnParentDelete"},
 		{name: "status_phase_removed", src: "kind: Task\nstatus:\n  phase: Running\n", wantErr: "phase"},
@@ -736,5 +741,67 @@ spec:
 	}
 	if !proto.Equal(&gw, &again) {
 		t.Errorf("gateway round trip changed:\n%s", out)
+	}
+}
+
+func TestAgent_RoundTrip(t *testing.T) {
+	want := &v1alpha1.Agent{
+		ApiVersion: v1alpha1.APIVersion,
+		Kind:       v1alpha1.KindAgent,
+		Metadata: &v1alpha1.ObjectMeta{
+			Name:       "platform-agent",
+			Atespace:   "default",
+			CreateTime: timestamppb.New(time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)),
+			Uid:        "11111111-2222-3333-4444-555555555555",
+			Labels:     map[string]string{"env": "prod"},
+		},
+		Spec: &v1alpha1.AgentSpec{
+			Workspace: &v1alpha1.WorkspaceRef{Name: "repo-ws", Path: "/workspace"},
+			Gateway:   &v1alpha1.GatewayRef{Name: "ceiling-gw"},
+			WorkerProfile: &v1alpha1.Profile{
+				Image: "us-docker.pkg.dev/p/worker@sha256:deadbeef",
+				Resources: &v1alpha1.ResourcesSpec{
+					Limits: &v1alpha1.ResourceList{Cpu: "2", Memory: "4Gi"},
+				},
+			},
+			Budget: &v1alpha1.BudgetSpec{
+				MaxWallClock:       durationpb.New(30 * time.Minute),
+				MaxConcurrentTasks: 4,
+				MaxTasks:           20,
+			},
+			Orchestrator: &v1alpha1.AgentOrchestratorSpec{
+				Profile:  &v1alpha1.Profile{Image: "us-docker.pkg.dev/p/orch@sha256:cafebabe"},
+				Gateway:  &v1alpha1.GatewayRef{Name: "orch-gw"},
+				Commands: []string{"/bin/orch"},
+				Env:      []*v1alpha1.EnvVar{{Name: "MODE", Value: "swarm"}},
+				Goal:     &v1alpha1.Goal{Text: "Coordinate workers"},
+				Config:   mustStruct(t, map[string]any{"strategy": "parallel"}),
+			},
+		},
+		Status: &v1alpha1.AgentStatus{
+			BudgetDeadline:       timestamppb.New(time.Date(2026, 11, 1, 10, 30, 0, 0, time.UTC)),
+			TotalTasks:           3,
+			ActiveTasks:          2,
+			OrchestratorActor:    "ax-agent-0123456789abcdef",
+			OrchestratorActorUid: "actor-uid-orch",
+			OrchestratorState:    v1alpha1.TaskState_TASK_STATE_RUNNING,
+			Conditions: []*v1alpha1.Condition{{
+				Type:       v1alpha1.ConditionBudget,
+				Status:     "True",
+				Reason:     "WithinBudget",
+				UpdateTime: timestamppb.New(time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)),
+			}},
+		},
+	}
+	out, err := yaml.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got v1alpha1.Agent
+	if err := yaml.Unmarshal(out, &got); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, out)
+	}
+	if !proto.Equal(want, &got) {
+		t.Errorf("agent yaml round trip changed:\n%s", out)
 	}
 }

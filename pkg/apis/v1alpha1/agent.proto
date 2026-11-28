@@ -1,0 +1,167 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package ax.v1alpha1;
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "pkg/apis/v1alpha1/common.proto";
+import "pkg/apis/v1alpha1/gateway.proto";
+import "pkg/apis/v1alpha1/task.proto";
+import "pkg/apis/v1alpha1/workspace.proto";
+
+option go_package = "github.com/google/ax/pkg/apis/v1alpha1";
+
+// Agent defines an immutable platform-managed orchestration envelope:
+// an optional shared Workspace, an optional Gateway policy ceiling, a default
+// worker Profile, hard BudgetSpec guardrails, and an optional sibling
+// orchestrator Substrate Actor.
+message Agent {
+  string api_version = 1;
+  string kind = 2;
+  // +k8s:required
+  ObjectMeta metadata = 3;
+  // +k8s:optional
+  AgentSpec spec = 4;
+  // Set by the server; ignored on input.
+  AgentStatus status = 5;
+}
+
+message AgentSpec {
+  // Optional shared Workspace for member tasks. Member tasks inherit this
+  // workspace when they omit spec.workspace, and cannot bind a different one.
+  WorkspaceRef workspace = 1;
+
+  // Optional Gateway policy ceiling for member tasks. Member tasks default to
+  // zero egress when omitting spec.gateway; any task setting spec.gateway must
+  // be a monotonic subset of this ceiling gateway.
+  GatewayRef gateway = 2;
+
+  // Optional default compute profile for member worker tasks. Precedence is
+  // whole-profile, never field-merged:
+  // Task.spec.profile > Agent.spec.worker_profile > Workspace.spec.profile.
+  Profile worker_profile = 3;
+
+  // Platform-enforced execution limits (wall clock, concurrency, task count).
+  // +k8s:optional
+  BudgetSpec budget = 4;
+
+  // Optional sibling orchestrator Actor configuration. When omitted, the Agent
+  // runs in external-orchestrator mode (driven over gRPC without a sibling actor).
+  AgentOrchestratorSpec orchestrator = 5;
+}
+
+message AgentOrchestratorSpec {
+  // Compute profile for the sibling orchestrator Substrate Actor.
+  Profile profile = 1;
+
+  // Optional Gateway bound to the sibling orchestrator Actor.
+  GatewayRef gateway = 2;
+
+  // Command argv; if empty, runs the resolved image's ENTRYPOINT + CMD.
+  repeated string commands = 3;
+
+  // Non-secret environment variables merged on top of the image's Env.
+  repeated EnvVar env = 4;
+
+  // Optional natural-language goal for the orchestrator.
+  Goal goal = 5;
+
+  // Free-form, runner-defined configuration (at most 16 KiB JSON).
+  google.protobuf.Struct config = 6;
+}
+
+message AgentStatus {
+  repeated Condition conditions = 1;
+
+  // Wall-clock deadline stamped once on first resume of the Agent or its first
+  // member task. Never reset on subsequent resumes.
+  google.protobuf.Timestamp budget_deadline = 2;
+
+  // Monotonic lifetime count of member tasks created under this Agent.
+  int32 total_tasks = 3;
+
+  // Live count of currently active member tasks. Computed on read, never stored.
+  int32 active_tasks = 4;
+
+  // Name of the sibling orchestrator Substrate Actor when spec.orchestrator is set.
+  string orchestrator_actor = 5;
+
+  // Live Substrate UID of the orchestrator Actor. Read live, never stored.
+  string orchestrator_actor_uid = 6;
+
+  // Live Substrate state of the orchestrator Actor. Read live, never stored.
+  TaskState orchestrator_state = 7;
+}
+
+// --- RPC Request & Response Messages ---
+
+message CreateAgentRequest {
+  // +k8s:required
+  Agent agent = 1;
+}
+
+message GetAgentRequest {
+  // +k8s:optional
+  // +k8s:format=k8s-short-name
+  string atespace = 1;
+  // +k8s:required
+  // +k8s:format=k8s-short-name
+  string name = 2;
+}
+
+message ListAgentsRequest {
+  string atespace = 1;
+  // Maximum number of agents to return; the server may return fewer. If unset,
+  // at most 50 are returned. Values above 1000 are coerced to 1000.
+  int32 page_size = 2;
+  // Page token from a previous ListAgents response. Leave empty for the first
+  // page.
+  string page_token = 3;
+}
+
+message ListAgentsResponse {
+  repeated Agent agents = 1;
+  // Token for the next page. Empty if this is the last page.
+  string next_page_token = 2;
+}
+
+message SuspendAgentRequest {
+  // +k8s:optional
+  // +k8s:format=k8s-short-name
+  string atespace = 1;
+  // +k8s:required
+  // +k8s:format=k8s-short-name
+  string name = 2;
+}
+
+message ResumeAgentRequest {
+  // +k8s:optional
+  // +k8s:format=k8s-short-name
+  string atespace = 1;
+  // +k8s:required
+  // +k8s:format=k8s-short-name
+  string name = 2;
+}
+
+message DeleteAgentRequest {
+  // +k8s:optional
+  // +k8s:format=k8s-short-name
+  string atespace = 1;
+  // +k8s:required
+  // +k8s:format=k8s-short-name
+  string name = 2;
+}

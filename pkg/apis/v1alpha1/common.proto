@@ -16,6 +16,7 @@ syntax = "proto3";
 
 package ax.v1alpha1;
 
+import "google/protobuf/duration.proto";
 import "google/protobuf/timestamp.proto";
 
 option go_package = "github.com/google/ax/pkg/apis/v1alpha1";
@@ -87,4 +88,37 @@ message ObjectRef {
   // Atespace of the referenced resource. Defaults to the referrer's own
   // atespace (metadata.atespace) when empty.
   string atespace = 2;
+}
+
+message EnvVar {
+  string name = 1;
+  string value = 2;
+}
+
+message Goal {
+  // Goal as natural language.
+  string text = 1;
+}
+
+// BudgetSpec defines hard platform-enforced execution limits applied outside
+// the agent loop.
+message BudgetSpec {
+  // Maximum wall-clock duration measured from first resume. When set, the
+  // control plane stamps status.budget_deadline once on first resume and
+  // suspends the resource once the deadline passes; subsequent Create/Resume
+  // calls fail closed with FailedPrecondition.
+  // +k8s:optional
+  google.protobuf.Duration max_wall_clock = 1;
+
+  // Maximum number of concurrently active member tasks allowed under an Agent.
+  // Valid only on AgentSpec.budget.
+  // +k8s:optional
+  // +k8s:minimum=0
+  int32 max_concurrent_tasks = 2;
+
+  // Maximum lifetime number of member tasks created under an Agent (tracked
+  // monotonically via AgentStatus.total_tasks). Valid only on AgentSpec.budget.
+  // +k8s:optional
+  // +k8s:minimum=0
+  int32 max_tasks = 3;
 }

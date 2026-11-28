@@ -28,11 +28,17 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation/field"
 )
 
-// SetupActorPrefix prefixes temporary Workspace setup actor names so the
-// runner control server routes their claims and events to the workspace setup
-// handler rather than looking up a Task row. Task names may not start with
-// this prefix because a Task's Substrate actor is named after metadata.name.
-const SetupActorPrefix = "ax-ws-setup-"
+// Reserved prefixes for internal Substrate actors and snapshot tags. User Task
+// names may not start with these prefixes because a Task's Substrate actor is
+// named after metadata.name.
+const (
+	// SetupActorPrefix prefixes temporary Workspace setup actor names.
+	SetupActorPrefix = "ax-ws-setup-"
+	// AgentActorPrefix prefixes sibling Agent orchestrator actor names.
+	AgentActorPrefix = "ax-agent-"
+	// ForkTagPrefix prefixes internal snapshot tags created by ForkTask.
+	ForkTagPrefix = "ax-fork-"
+)
 
 func ValidateCreateTaskRequest(ctx context.Context, req *v1alpha1.CreateTaskRequest) field.ErrorList {
 	// Call the generated validation.
@@ -40,6 +46,76 @@ func ValidateCreateTaskRequest(ctx context.Context, req *v1alpha1.CreateTaskRequ
 	errs := Validate_CreateTaskRequest(ctx, op, nil, req, nil)
 	errs = append(errs, toErrorList(field.NewPath("task"), validateTask(req.Task))...)
 	return errs
+}
+
+func ValidateForkTaskRequest(ctx context.Context, req *v1alpha1.ForkTaskRequest) field.ErrorList {
+	if req == nil {
+		return field.ErrorList{field.Required(field.NewPath(""), "request is required")}
+	}
+	op := operation.Operation{Type: operation.Create}
+	errs := Validate_ForkTaskRequest(ctx, op, nil, req, nil)
+	errs = append(errs, toErrorList(field.NewPath(""), validateForkTask(req))...)
+	return errs
+}
+
+func ValidateListTasksRequest(_ context.Context, req *v1alpha1.ListTasksRequest) field.ErrorList {
+	if req == nil {
+		return nil
+	}
+	var errs field.ErrorList
+	if ns := req.GetAtespace(); ns != "" && ns != "*" {
+		if err := ValidateName(ns); err != nil {
+			errs = append(errs, field.Invalid(field.NewPath("atespace"), ns, err.Error()))
+		}
+	}
+	if req.GetPageSize() < 0 {
+		errs = append(errs, field.Invalid(field.NewPath("pageSize"), req.GetPageSize(), "must not be negative"))
+	}
+	if a := req.GetAgent(); a != "" {
+		if err := ValidateName(a); err != nil {
+			errs = append(errs, field.Invalid(field.NewPath("agent"), a, err.Error()))
+		}
+	}
+	if p := req.GetParentTask(); p != "" {
+		if err := ValidateName(p); err != nil {
+			errs = append(errs, field.Invalid(field.NewPath("parentTask"), p, err.Error()))
+		}
+	}
+	if err := validateLabels("labelSelector", req.GetLabelSelector()); err != nil {
+		errs = append(errs, field.Invalid(field.NewPath("labelSelector"), field.OmitValueType{}, err.Error()))
+	}
+	return errs
+}
+
+func validateReservedTaskName(fieldName, name string) error {
+	switch {
+	case strings.HasPrefix(name, SetupActorPrefix):
+		return fmt.Errorf("%s: prefix %q is reserved for workspace setup actors", fieldName, SetupActorPrefix)
+	case strings.HasPrefix(name, AgentActorPrefix):
+		return fmt.Errorf("%s: prefix %q is reserved for agent orchestrator actors", fieldName, AgentActorPrefix)
+	case strings.HasPrefix(name, ForkTagPrefix):
+		return fmt.Errorf("%s: prefix %q is reserved for task fork tags", fieldName, ForkTagPrefix)
+	}
+	return nil
+}
+
+func validateForkTask(req *v1alpha1.ForkTaskRequest) error {
+	if err := validateReservedTaskName("name", req.GetName()); err != nil {
+		return err
+	}
+	if req.GetName() != "" && req.GetName() == req.GetSourceTask() {
+		return errors.New("name: forked task name must differ from sourceTask")
+	}
+	if req.GetGateway() != nil && req.GetClearGateway() {
+		return errors.New("gateway: cannot be set together with clearGateway")
+	}
+	if err := validateGatewayRef("gateway", req.GetGateway()); err != nil {
+		return err
+	}
+	if err := validateBudget("budget", req.GetBudget(), false); err != nil {
+		return err
+	}
+	return validateLabels("labels", req.GetLabels())
 }
 
 // validateTask reports the first problem with a task that would make it
@@ -50,17 +126,20 @@ func validateTask(t *v1alpha1.Task) error {
 	if t == nil {
 		return nil // the generated validation flags it
 	}
-	if strings.HasPrefix(t.GetMetadata().GetName(), SetupActorPrefix) {
-		return fmt.Errorf("metadata.name: prefix %q is reserved for workspace setup actors", SetupActorPrefix)
+	if err := validateReservedTaskName("metadata.name", t.GetMetadata().GetName()); err != nil {
+		return err
+	}
+	if err := validateLabels("metadata.labels", t.GetMetadata().GetLabels()); err != nil {
+		return err
 	}
 	spec := t.GetSpec()
 	if err := validateProfile("spec.profile", spec.GetProfile()); err != nil {
 		return err
 	}
-	// A task without a profile uses its Workspace's, which the API server
-	// checks against the stored Workspace.
-	if !ProfileNamesImage(spec.GetProfile()) && spec.GetWorkspace() == nil {
-		return errors.New("spec.profile: image or ateTemplate.name is required unless spec.workspace names a Workspace with a profile")
+	// A task without a profile uses its Agent's workerProfile or its Workspace's
+	// profile, which the API server checks against the stored resources.
+	if !ProfileNamesImage(spec.GetProfile()) && spec.GetWorkspace() == nil && spec.GetAgent() == "" {
+		return errors.New("spec.profile: image or ateTemplate.name is required unless spec.workspace or spec.agent provides a profile")
 	}
 	if ref := spec.GetWorkspace(); ref != nil {
 		if ref.GetName() == "" {
@@ -71,6 +150,12 @@ func validateTask(t *v1alpha1.Task) error {
 		}
 	}
 	if err := validateGatewayRef("spec.gateway", spec.GetGateway()); err != nil {
+		return err
+	}
+	if parent := spec.GetParentTask(); parent != "" && parent == t.GetMetadata().GetName() {
+		return errors.New("spec.parentTask: task cannot be its own parent")
+	}
+	if err := validateBudget("spec.budget", spec.GetBudget(), false); err != nil {
 		return err
 	}
 	if err := ValidateTaskConfig(spec); err != nil {

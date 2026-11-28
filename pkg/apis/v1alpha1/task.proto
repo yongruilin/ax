@@ -17,6 +17,7 @@ syntax = "proto3";
 package ax.v1alpha1;
 
 import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
 import "pkg/apis/v1alpha1/common.proto";
 import "pkg/apis/v1alpha1/gateway.proto";
 import "pkg/apis/v1alpha1/workspace.proto";
@@ -28,6 +29,7 @@ message Task {
   string kind = 2;
   // +k8s:required
   ObjectMeta metadata = 3;
+  // +k8s:optional
   TaskSpec spec = 4;
   // Set by the server; ignored on input.
   TaskStatus status = 5;
@@ -87,16 +89,25 @@ message TaskSpec {
   // Logical multi-turn session / conversation thread ID. Defaults to
   // metadata.uid on CreateTask if unset.
   string session_id = 9;
-}
 
-message EnvVar {
-  string name = 1;
-  string value = 2;
-}
+  // Held for removed retry field (#770).
+  reserved 10;
 
-message Goal {
-  // Goal as natural language.
-  string text = 1;
+  // Optional name of the Agent envelope (in the same atespace) governing this
+  // task's workspace scope, Gateway ceiling, worker profile, and budgets.
+  // +k8s:optional
+  // +k8s:format=k8s-short-name
+  string agent = 11;
+
+  // Optional name of the parent Task (in the same atespace) for lineage
+  // tracking, session inheritance, depth capping, and cascade deletion.
+  // +k8s:optional
+  // +k8s:format=k8s-short-name
+  string parent_task = 12;
+
+  // Optional platform-enforced wall-clock budget for this task.
+  // +k8s:optional
+  BudgetSpec budget = 13;
 }
 
 // TaskState is where a task is in its lifecycle.
@@ -133,6 +144,10 @@ message TaskStatus {
   // Effective command argv executed by each run: spec.commands if set,
   // otherwise the image's ENTRYPOINT + CMD.
   repeated string resolved_argv = 6;
+  // Wall-clock deadline stamped once on first resume when spec.budget (or the
+  // governing Agent's budget) sets max_wall_clock. Never reset on subsequent
+  // resumes.
+  google.protobuf.Timestamp budget_deadline = 7;
 }
 
 // --- RPC Request & Response Messages ---
@@ -151,6 +166,17 @@ message ListTasksRequest {
   // Page token from a previous ListTasks response. Leave empty for the first
   // page.
   string page_token = 3;
+  // Filter tasks bound to this Agent name (evaluated before pagination).
+  string agent = 4;
+  // Filter tasks whose spec.parent_task matches this task name (evaluated
+  // before pagination).
+  string parent_task = 5;
+  // Filter tasks whose spec.session_id matches this value (evaluated before
+  // pagination).
+  string session_id = 6;
+  // Filter tasks whose metadata.labels contain every key/value pair here
+  // (evaluated before pagination).
+  map<string, string> label_selector = 7;
 }
 
 message ListTasksResponse {
@@ -167,6 +193,8 @@ message CreateTaskRequest {
 message DeleteTaskRequest {
   string atespace = 1;
   string name = 2;
+  // When true, delete descendant tasks bottom-up before deleting this task.
+  bool cascade = 3;
 }
 
 message SuspendTaskRequest {
@@ -177,4 +205,37 @@ message SuspendTaskRequest {
 message ResumeTaskRequest {
   string atespace = 1;
   string name = 2;
+}
+
+// ForkTaskRequest snapshots an existing source task and creates a new suspended
+// child task initialized from that snapshot with optional narrowed/cleared
+// gateway, goal, commands, session_id, budget, and labels.
+message ForkTaskRequest {
+  // +k8s:optional
+  // +k8s:format=k8s-short-name
+  string atespace = 1;
+  // +k8s:required
+  // +k8s:format=k8s-short-name
+  string source_task = 2;
+  // +k8s:required
+  // +k8s:format=k8s-short-name
+  string name = 3;
+  // Optional Gateway to bind on the forked task. Mutually exclusive with
+  // clear_gateway.
+  GatewayRef gateway = 4;
+  // When true, the forked task binds no Gateway (zero egress), even if the
+  // source task had one. Mutually exclusive with gateway.
+  bool clear_gateway = 5;
+  // Optional override for the forked task's goal.
+  Goal goal = 6;
+  // Optional override for the forked task's commands.
+  repeated string commands = 7;
+  // Optional override for spec.session_id; inherits source task's session_id
+  // when omitted.
+  string session_id = 8;
+  // Optional wall-clock budget for the forked task.
+  // +k8s:optional
+  BudgetSpec budget = 9;
+  // Optional labels applied to the forked task metadata.
+  map<string, string> labels = 10;
 }

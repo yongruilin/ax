@@ -23,6 +23,7 @@ package v1alpha1
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
+	durationpb "google.golang.org/protobuf/types/known/durationpb"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
 	reflect "reflect"
 	sync "sync"
@@ -450,11 +451,183 @@ func (x *ObjectRef) GetAtespace() string {
 	return ""
 }
 
+type EnvVar struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Value         string                 `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EnvVar) Reset() {
+	*x = EnvVar{}
+	mi := &file_pkg_apis_v1alpha1_common_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EnvVar) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EnvVar) ProtoMessage() {}
+
+func (x *EnvVar) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_apis_v1alpha1_common_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EnvVar.ProtoReflect.Descriptor instead.
+func (*EnvVar) Descriptor() ([]byte, []int) {
+	return file_pkg_apis_v1alpha1_common_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *EnvVar) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *EnvVar) GetValue() string {
+	if x != nil {
+		return x.Value
+	}
+	return ""
+}
+
+type Goal struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Goal as natural language.
+	Text          string `protobuf:"bytes,1,opt,name=text,proto3" json:"text,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Goal) Reset() {
+	*x = Goal{}
+	mi := &file_pkg_apis_v1alpha1_common_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Goal) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Goal) ProtoMessage() {}
+
+func (x *Goal) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_apis_v1alpha1_common_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Goal.ProtoReflect.Descriptor instead.
+func (*Goal) Descriptor() ([]byte, []int) {
+	return file_pkg_apis_v1alpha1_common_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *Goal) GetText() string {
+	if x != nil {
+		return x.Text
+	}
+	return ""
+}
+
+// BudgetSpec defines hard platform-enforced execution limits applied outside
+// the agent loop.
+type BudgetSpec struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Maximum wall-clock duration measured from first resume. When set, the
+	// control plane stamps status.budget_deadline once on first resume and
+	// suspends the resource once the deadline passes; subsequent Create/Resume
+	// calls fail closed with FailedPrecondition.
+	// +k8s:optional
+	MaxWallClock *durationpb.Duration `protobuf:"bytes,1,opt,name=max_wall_clock,json=maxWallClock,proto3" json:"max_wall_clock,omitempty"`
+	// Maximum number of concurrently active member tasks allowed under an Agent.
+	// Valid only on AgentSpec.budget.
+	// +k8s:optional
+	// +k8s:minimum=0
+	MaxConcurrentTasks int32 `protobuf:"varint,2,opt,name=max_concurrent_tasks,json=maxConcurrentTasks,proto3" json:"max_concurrent_tasks,omitempty"`
+	// Maximum lifetime number of member tasks created under an Agent (tracked
+	// monotonically via AgentStatus.total_tasks). Valid only on AgentSpec.budget.
+	// +k8s:optional
+	// +k8s:minimum=0
+	MaxTasks      int32 `protobuf:"varint,3,opt,name=max_tasks,json=maxTasks,proto3" json:"max_tasks,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BudgetSpec) Reset() {
+	*x = BudgetSpec{}
+	mi := &file_pkg_apis_v1alpha1_common_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BudgetSpec) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BudgetSpec) ProtoMessage() {}
+
+func (x *BudgetSpec) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_apis_v1alpha1_common_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BudgetSpec.ProtoReflect.Descriptor instead.
+func (*BudgetSpec) Descriptor() ([]byte, []int) {
+	return file_pkg_apis_v1alpha1_common_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *BudgetSpec) GetMaxWallClock() *durationpb.Duration {
+	if x != nil {
+		return x.MaxWallClock
+	}
+	return nil
+}
+
+func (x *BudgetSpec) GetMaxConcurrentTasks() int32 {
+	if x != nil {
+		return x.MaxConcurrentTasks
+	}
+	return 0
+}
+
+func (x *BudgetSpec) GetMaxTasks() int32 {
+	if x != nil {
+		return x.MaxTasks
+	}
+	return 0
+}
+
 var File_pkg_apis_v1alpha1_common_proto protoreflect.FileDescriptor
 
 const file_pkg_apis_v1alpha1_common_proto_rawDesc = "" +
 	"\n" +
-	"\x1epkg/apis/v1alpha1/common.proto\x12\vax.v1alpha1\x1a\x1fgoogle/protobuf/timestamp.proto\"\x93\x03\n" +
+	"\x1epkg/apis/v1alpha1/common.proto\x12\vax.v1alpha1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\x93\x03\n" +
 	"\n" +
 	"ObjectMeta\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1a\n" +
@@ -489,7 +662,17 @@ const file_pkg_apis_v1alpha1_common_proto_rawDesc = "" +
 	"\fate_template\x18\x03 \x01(\v2\x16.ax.v1alpha1.ObjectRefR\vateTemplate\";\n" +
 	"\tObjectRef\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1a\n" +
-	"\batespace\x18\x02 \x01(\tR\batespaceB(Z&github.com/google/ax/pkg/apis/v1alpha1b\x06proto3"
+	"\batespace\x18\x02 \x01(\tR\batespace\"2\n" +
+	"\x06EnvVar\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value\"\x1a\n" +
+	"\x04Goal\x12\x12\n" +
+	"\x04text\x18\x01 \x01(\tR\x04text\"\x9c\x01\n" +
+	"\n" +
+	"BudgetSpec\x12?\n" +
+	"\x0emax_wall_clock\x18\x01 \x01(\v2\x19.google.protobuf.DurationR\fmaxWallClock\x120\n" +
+	"\x14max_concurrent_tasks\x18\x02 \x01(\x05R\x12maxConcurrentTasks\x12\x1b\n" +
+	"\tmax_tasks\x18\x03 \x01(\x05R\bmaxTasksB(Z&github.com/google/ax/pkg/apis/v1alpha1b\x06proto3"
 
 var (
 	file_pkg_apis_v1alpha1_common_proto_rawDescOnce sync.Once
@@ -503,7 +686,7 @@ func file_pkg_apis_v1alpha1_common_proto_rawDescGZIP() []byte {
 	return file_pkg_apis_v1alpha1_common_proto_rawDescData
 }
 
-var file_pkg_apis_v1alpha1_common_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_pkg_apis_v1alpha1_common_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
 var file_pkg_apis_v1alpha1_common_proto_goTypes = []any{
 	(*ObjectMeta)(nil),            // 0: ax.v1alpha1.ObjectMeta
 	(*ResourcesSpec)(nil),         // 1: ax.v1alpha1.ResourcesSpec
@@ -511,23 +694,28 @@ var file_pkg_apis_v1alpha1_common_proto_goTypes = []any{
 	(*Condition)(nil),             // 3: ax.v1alpha1.Condition
 	(*Profile)(nil),               // 4: ax.v1alpha1.Profile
 	(*ObjectRef)(nil),             // 5: ax.v1alpha1.ObjectRef
-	nil,                           // 6: ax.v1alpha1.ObjectMeta.LabelsEntry
-	(*timestamppb.Timestamp)(nil), // 7: google.protobuf.Timestamp
+	(*EnvVar)(nil),                // 6: ax.v1alpha1.EnvVar
+	(*Goal)(nil),                  // 7: ax.v1alpha1.Goal
+	(*BudgetSpec)(nil),            // 8: ax.v1alpha1.BudgetSpec
+	nil,                           // 9: ax.v1alpha1.ObjectMeta.LabelsEntry
+	(*timestamppb.Timestamp)(nil), // 10: google.protobuf.Timestamp
+	(*durationpb.Duration)(nil),   // 11: google.protobuf.Duration
 }
 var file_pkg_apis_v1alpha1_common_proto_depIdxs = []int32{
-	7, // 0: ax.v1alpha1.ObjectMeta.create_time:type_name -> google.protobuf.Timestamp
-	6, // 1: ax.v1alpha1.ObjectMeta.labels:type_name -> ax.v1alpha1.ObjectMeta.LabelsEntry
-	7, // 2: ax.v1alpha1.ObjectMeta.update_time:type_name -> google.protobuf.Timestamp
-	7, // 3: ax.v1alpha1.ObjectMeta.delete_time:type_name -> google.protobuf.Timestamp
-	2, // 4: ax.v1alpha1.ResourcesSpec.limits:type_name -> ax.v1alpha1.ResourceList
-	7, // 5: ax.v1alpha1.Condition.update_time:type_name -> google.protobuf.Timestamp
-	1, // 6: ax.v1alpha1.Profile.resources:type_name -> ax.v1alpha1.ResourcesSpec
-	5, // 7: ax.v1alpha1.Profile.ate_template:type_name -> ax.v1alpha1.ObjectRef
-	8, // [8:8] is the sub-list for method output_type
-	8, // [8:8] is the sub-list for method input_type
-	8, // [8:8] is the sub-list for extension type_name
-	8, // [8:8] is the sub-list for extension extendee
-	0, // [0:8] is the sub-list for field type_name
+	10, // 0: ax.v1alpha1.ObjectMeta.create_time:type_name -> google.protobuf.Timestamp
+	9,  // 1: ax.v1alpha1.ObjectMeta.labels:type_name -> ax.v1alpha1.ObjectMeta.LabelsEntry
+	10, // 2: ax.v1alpha1.ObjectMeta.update_time:type_name -> google.protobuf.Timestamp
+	10, // 3: ax.v1alpha1.ObjectMeta.delete_time:type_name -> google.protobuf.Timestamp
+	2,  // 4: ax.v1alpha1.ResourcesSpec.limits:type_name -> ax.v1alpha1.ResourceList
+	10, // 5: ax.v1alpha1.Condition.update_time:type_name -> google.protobuf.Timestamp
+	1,  // 6: ax.v1alpha1.Profile.resources:type_name -> ax.v1alpha1.ResourcesSpec
+	5,  // 7: ax.v1alpha1.Profile.ate_template:type_name -> ax.v1alpha1.ObjectRef
+	11, // 8: ax.v1alpha1.BudgetSpec.max_wall_clock:type_name -> google.protobuf.Duration
+	9,  // [9:9] is the sub-list for method output_type
+	9,  // [9:9] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_pkg_apis_v1alpha1_common_proto_init() }
@@ -541,7 +729,7 @@ func file_pkg_apis_v1alpha1_common_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_pkg_apis_v1alpha1_common_proto_rawDesc), len(file_pkg_apis_v1alpha1_common_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   7,
+			NumMessages:   10,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
