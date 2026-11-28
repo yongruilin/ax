@@ -137,7 +137,7 @@ func newProbeHTTPClient() *http.Client {
 // what AX stores in the task's status: the resolved template name and resolved
 // argv. The caller sets the state, and the server reads the rest of the status
 // from the actor.
-func (m *TaskManager) ensureSubstrateResources(ctx context.Context, task *v1alpha1.Task, ws *v1alpha1.Workspace) error {
+func (m *TaskManager) ensureSubstrateResources(ctx context.Context, task *v1alpha1.Task, ws *v1alpha1.Workspace, fallbackProfile *v1alpha1.Profile) error {
 	if task.Metadata == nil {
 		task.Metadata = &v1alpha1.ObjectMeta{}
 	}
@@ -156,7 +156,7 @@ func (m *TaskManager) ensureSubstrateResources(ctx context.Context, task *v1alph
 
 	now := time.Now()
 
-	effective := EffectiveProfile(ws.GetSpec().GetProfile(), task.Spec.GetProfile())
+	effective := EffectiveTaskProfile(ws.GetSpec().GetProfile(), fallbackProfile, task.Spec.GetProfile())
 
 	// Resource limits are enforced by the template, so they are checked here as
 	// well as at apply time: a task must never run without limits it asked for.
@@ -248,11 +248,18 @@ func (m *TaskManager) bindGateway(ctx context.Context, task *v1alpha1.Task, gw *
 // runs bindGateway, so the actor is suspended even when bindGateway fails. A
 // failure to suspend the actor is returned without changing the task's status.
 func (m *TaskManager) Suspend(ctx context.Context, task *v1alpha1.Task, ws *v1alpha1.Workspace, gw *v1alpha1.Gateway) error {
+	return m.SuspendWithFallbackProfile(ctx, task, ws, gw, nil)
+}
+
+// SuspendWithFallbackProfile behaves like Suspend, falling back to
+// fallbackProfile (for example Agent.spec.worker_profile) when Task.spec.profile
+// is omitted, before falling back to Workspace.spec.profile.
+func (m *TaskManager) SuspendWithFallbackProfile(ctx context.Context, task *v1alpha1.Task, ws *v1alpha1.Workspace, gw *v1alpha1.Gateway, fallbackProfile *v1alpha1.Profile) error {
 	var prevStatus *v1alpha1.TaskStatus
 	if task.GetStatus() != nil {
 		prevStatus = proto.Clone(task.Status).(*v1alpha1.TaskStatus)
 	}
-	if err := m.ensureSubstrateResources(ctx, task, ws); err != nil {
+	if err := m.ensureSubstrateResources(ctx, task, ws, fallbackProfile); err != nil {
 		return err
 	}
 	atespace, actorName := task.Metadata.Atespace, task.Metadata.Name
@@ -278,7 +285,14 @@ func (m *TaskManager) Suspend(ctx context.Context, task *v1alpha1.Task, ws *v1al
 // repeats the push. A runner that accepted the task and is still working when
 // the wait ends is not an error.
 func (m *TaskManager) Resume(ctx context.Context, task *v1alpha1.Task, ws *v1alpha1.Workspace, gw *v1alpha1.Gateway) error {
-	if err := m.ensureSubstrateResources(ctx, task, ws); err != nil {
+	return m.ResumeWithFallbackProfile(ctx, task, ws, gw, nil)
+}
+
+// ResumeWithFallbackProfile behaves like Resume, falling back to
+// fallbackProfile (for example Agent.spec.worker_profile) when Task.spec.profile
+// is omitted, before falling back to Workspace.spec.profile.
+func (m *TaskManager) ResumeWithFallbackProfile(ctx context.Context, task *v1alpha1.Task, ws *v1alpha1.Workspace, gw *v1alpha1.Gateway, fallbackProfile *v1alpha1.Profile) error {
+	if err := m.ensureSubstrateResources(ctx, task, ws, fallbackProfile); err != nil {
 		return err
 	}
 	if err := m.bindGateway(ctx, task, gw); err != nil {

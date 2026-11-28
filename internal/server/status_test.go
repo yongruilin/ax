@@ -69,7 +69,10 @@ func TestStoredStatus(t *testing.T) {
 func TestTasksGoThroughHelpers(t *testing.T) {
 	helpers := map[string]bool{
 		"getStoredTask": true, "getTask": true, "listTasks": true,
-		"saveTask": true, "updateTask": true, "deleteTask": true,
+		"listStoredTasks": true,
+		"saveTask":        true, "updateTask": true, "deleteTask": true,
+		"deleteStoredTask": true,
+		"saveTaskForkTag":  true, "getTaskForkTag": true, "deleteTaskForkTag": true,
 	}
 	files, err := filepath.Glob("*.go")
 	if err != nil {
@@ -100,5 +103,32 @@ func TestTasksGoThroughHelpers(t *testing.T) {
 				return true
 			})
 		}
+	}
+}
+
+func TestStoredAgentStatus(t *testing.T) {
+	in := &v1alpha1.AgentStatus{
+		TotalTasks:           5,
+		ActiveTasks:          2,
+		OrchestratorActor:    "ax-agent-0123456789abcdef",
+		OrchestratorActorUid: "uid-live",
+		OrchestratorState:    v1alpha1.TaskState_TASK_STATE_RUNNING,
+		Conditions: []*v1alpha1.Condition{
+			{Type: v1alpha1.ConditionReady, Status: "True"},
+			{Type: v1alpha1.ConditionBudget, Status: "False", Reason: v1alpha1.ReasonBudgetExceeded},
+		},
+	}
+	got := storedAgentStatus(in)
+	if got.TotalTasks != 5 {
+		t.Errorf("TotalTasks = %d, want 5", got.TotalTasks)
+	}
+	if got.ActiveTasks != 0 || got.OrchestratorActor != "" || got.OrchestratorActorUid != "" || got.OrchestratorState != v1alpha1.TaskState_TASK_STATE_UNSPECIFIED {
+		t.Errorf("live fields were not stripped: %+v", got)
+	}
+	if len(got.Conditions) != 1 || got.Conditions[0].Type != v1alpha1.ConditionBudget {
+		t.Errorf("Conditions = %v, want only Budget", got.Conditions)
+	}
+	if in.ActiveTasks != 2 || in.OrchestratorActor != "ax-agent-0123456789abcdef" {
+		t.Errorf("storedAgentStatus mutated its input: %+v", in)
 	}
 }

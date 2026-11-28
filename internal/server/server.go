@@ -51,6 +51,13 @@ type Options struct {
 	// When omitted, NewServer constructs one backed by taskManager's Substrate
 	// client and Locker; it has no SetupRunner, so it does not pre-warm.
 	WorkspaceManager *controller.WorkspaceManager
+	// AgentManager manages optional sibling orchestrator Actors for Agents.
+	// When omitted, NewServer constructs one backed by taskManager's Substrate
+	// client and explicit Locker.
+	AgentManager *controller.AgentManager
+	// Now overrides the wall-clock source for budget deadline computation and
+	// expiry checks (defaults to time.Now).
+	Now func() time.Time
 }
 
 // Server provides the gRPC API for AX.
@@ -60,6 +67,8 @@ type Server struct {
 	locker      lock.Locker
 	taskManager *controller.TaskManager
 	workspaces  *controller.WorkspaceManager
+	agents      *controller.AgentManager
+	now         func() time.Time
 	// substrate is the taskManager's client. It is read for the parts of a
 	// task's status owned by its actor, which the store never holds.
 	substrate  *substrate.Client
@@ -86,12 +95,26 @@ func NewServer(s store.Store, taskManager *controller.TaskManager, opts ...Optio
 			Store:  s,
 		})
 	}
+	agents := opt.AgentManager
+	if agents == nil {
+		agents = controller.NewAgentManager(taskManager.Client(), locker, controller.AgentManagerOptions{
+			RouterURL:             taskManager.RouterURL,
+			RunnerVolumeImage:     taskManager.RunnerVolumeImage,
+			WorkspaceReadyTimeout: taskManager.WorkspaceReadyTimeout,
+		})
+	}
+	nowFn := opt.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 
 	srv := &Server{
 		store:       s,
 		locker:      locker,
 		taskManager: taskManager,
 		workspaces:  workspaces,
+		agents:      agents,
+		now:         nowFn,
 		substrate:   taskManager.Client(),
 	}
 	srv.grpcServer = grpc.NewServer(grpc.StatsHandler(telemetry.ServerStatsHandler(func() map[string]grpc.ServiceInfo {
@@ -142,13 +165,22 @@ func (s *Server) GetTask(ctx context.Context, req *v1alpha1.GetTaskRequest) (*v1
 }
 
 func (s *Server) ListTasks(ctx context.Context, req *v1alpha1.ListTasksRequest) (*v1alpha1.ListTasksResponse, error) {
+	if errs := apivalidation.ValidateListTasksRequest(ctx, req); len(errs) > 0 {
+		return nil, status.Error(codes.InvalidArgument, errs.ToAggregate().Error())
+	}
 	atespace := req.GetAtespace()
 	offset, size, err := pageStart(atespace, req.GetPageSize(), req.GetPageToken())
 	if err != nil {
 		return nil, err
 	}
+	filter := store.TaskFilter{
+		Agent:      req.GetAgent(),
+		ParentTask: req.GetParentTask(),
+		SessionID:  req.GetSessionId(),
+		Labels:     req.GetLabelSelector(),
+	}
 	// One task more than the page shows whether another page follows.
-	tasks, err := s.listTasks(ctx, atespace, size+1, offset)
+	tasks, err := s.listTasks(ctx, atespace, filter, size+1, offset)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "listing tasks: %v", err)
 	}
@@ -175,6 +207,19 @@ func (s *Server) CreateTask(ctx context.Context, req *v1alpha1.CreateTaskRequest
 	atespace := atespaceOrDefault(task.Metadata.Atespace)
 	task.Metadata.Atespace = atespace
 	taskName := task.Metadata.GetName()
+	if task.Spec == nil {
+		task.Spec = &v1alpha1.TaskSpec{}
+	}
+
+	// Global lock order: agent -> task -> workspace -> gateway.
+	agentName := task.Spec.GetAgent()
+	if agentName != "" {
+		agentUnlock, err := s.locker.Lock(ctx, "agent", atespace, agentName)
+		if err != nil {
+			return nil, status.Errorf(codes.Aborted, "locking agent %s/%s: %v", atespace, agentName, err)
+		}
+		defer agentUnlock()
+	}
 
 	// Acquire exclusive lock for this task.
 	unlock, err := s.locker.Lock(ctx, "task", atespace, taskName)
@@ -191,6 +236,49 @@ func (s *Server) CreateTask(ctx context.Context, req *v1alpha1.CreateTaskRequest
 	}
 	if !errors.Is(err, store.ErrNotFound) {
 		return nil, status.Errorf(codes.Internal, "checking existing task: %v", err)
+	}
+
+	// Validate governing Agent envelope (existence, budget, max_tasks, workspace
+	// scoping) when spec.agent is set.
+	var agent *v1alpha1.Agent
+	if agentName != "" {
+		agent, err = s.store.GetAgent(ctx, atespace, agentName)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, status.Errorf(codes.FailedPrecondition, "agent %q not found in atespace %q", agentName, atespace)
+		}
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "getting agent %q: %v", agentName, err)
+		}
+		if agent.GetMetadata().GetDeleteTime() != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "agent %q is being deleted", agentName)
+		}
+		if err := s.checkAgentBudgetLocked(ctx, agent); err != nil {
+			return nil, err
+		}
+		if maxTasks := agent.GetSpec().GetBudget().GetMaxTasks(); maxTasks > 0 && agent.GetStatus().GetTotalTasks() >= maxTasks {
+			return nil, status.Errorf(codes.ResourceExhausted, "agent %q reached maxTasks limit (%d/%d)", agentName, agent.GetStatus().GetTotalTasks(), maxTasks)
+		}
+		if agentWS := agent.GetSpec().GetWorkspace(); agentWS != nil && agentWS.GetName() != "" {
+			if task.Spec.Workspace == nil || task.Spec.Workspace.Name == "" {
+				task.Spec.Workspace = proto.Clone(agentWS).(*v1alpha1.WorkspaceRef)
+			} else if task.Spec.Workspace.Name != agentWS.Name {
+				return nil, status.Errorf(codes.PermissionDenied, "task workspace %q does not match agent %q workspace %q", task.Spec.Workspace.Name, agentName, agentWS.Name)
+			}
+		}
+	}
+
+	// Validate parent_task lineage (#542): existence, depth cap, session inheritance.
+	if parentName := task.Spec.GetParentTask(); parentName != "" {
+		parent, err := s.checkTaskLineageDepth(ctx, atespace, parentName)
+		if err != nil {
+			return nil, err
+		}
+		if parent.GetSpec().GetAgent() != "" && agentName != "" && parent.GetSpec().GetAgent() != agentName {
+			return nil, status.Errorf(codes.PermissionDenied, "parent task %q belongs to agent %q, not %q", parentName, parent.GetSpec().GetAgent(), agentName)
+		}
+		if task.Spec.SessionId == "" && parent.GetSpec().GetSessionId() != "" {
+			task.Spec.SessionId = parent.GetSpec().GetSessionId()
+		}
 	}
 
 	// Tasks are immutable, so a task created before its Workspace would keep
@@ -211,40 +299,38 @@ func (s *Server) CreateTask(ctx context.Context, req *v1alpha1.CreateTaskRequest
 			return nil, status.Errorf(codes.FailedPrecondition, "workspace %q in atespace %q failed setup: %s", wsName, atespace, workspace.GetStatus().GetLastSetupError())
 		}
 	}
-	// A task without a profile runs its Workspace's; there is no default
-	// image to fall back to.
-	if !apivalidation.ProfileNamesImage(task.GetSpec().GetProfile()) && !apivalidation.ProfileNamesImage(workspace.GetSpec().GetProfile()) {
-		return nil, status.Errorf(codes.InvalidArgument, "spec.profile: image or ateTemplate.name is required because workspace %q sets no spec.profile", task.GetSpec().GetWorkspace().GetName())
+	// Whole-profile precedence: Task.spec.profile > Agent.spec.worker_profile >
+	// Workspace.spec.profile. There is no default image to fall back to.
+	agentWorkerProfile := agent.GetSpec().GetWorkerProfile()
+	effectiveProfile := controller.EffectiveTaskProfile(workspace.GetSpec().GetProfile(), agentWorkerProfile, task.GetSpec().GetProfile())
+	if !apivalidation.ProfileNamesImage(effectiveProfile) {
+		if wsName := task.GetSpec().GetWorkspace().GetName(); wsName != "" {
+			return nil, status.Errorf(codes.InvalidArgument, "spec.profile: image or ateTemplate.name is required because workspace %q sets no spec.profile", wsName)
+		}
+		return nil, status.Errorf(codes.InvalidArgument, "spec.profile: image or ateTemplate.name is required because agent %q sets no workerProfile or workspace profile", agentName)
 	}
 	// A task gets its Gateway's rules when it is created, so the Gateway must
-	// already exist.
-	var gateway *v1alpha1.Gateway
-	if gwName := task.GetSpec().GetGateway().GetName(); gwName != "" {
-		gateway, err = s.store.GetGateway(ctx, atespace, gwName)
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, status.Errorf(codes.FailedPrecondition, "gateway %q not found in atespace %q", gwName, atespace)
-		}
-		if err != nil {
-			return nil, status.Errorf(codes.Internal, "getting gateway %q: %v", gwName, err)
-		}
+	// already exist. Under an Agent, omitting spec.gateway defaults to zero
+	// egress, and any explicit Gateway must be a monotonic subset of the Agent's
+	// ceiling gateway.
+	gateway, err := s.validateTaskGatewayAgainstAgent(ctx, atespace, agent, task.GetSpec().GetGateway().GetName())
+	if err != nil {
+		return nil, err
 	}
 
-	if task.Spec == nil {
-		task.Spec = &v1alpha1.TaskSpec{}
-	}
 	task.Status = &v1alpha1.TaskStatus{}
 	if len(task.Spec.Commands) > 0 {
 		task.Status.ResolvedArgv = slices.Clone(task.Spec.Commands)
 	}
 
 	// New tasks start suspended.
-	if err := s.taskManager.Suspend(ctx, task, workspace, gateway); err != nil {
+	if err := s.taskManager.SuspendWithFallbackProfile(ctx, task, workspace, gateway, agentWorkerProfile); err != nil {
 		slog.Error("provisioning task on substrate failed", "atespace", atespace, "task", taskName, "error", err)
 		s.deleteFailedCreate(ctx, task)
 		return nil, substrateError(err, "provisioning task on substrate")
 	}
 	// The task is stored, and so created, only now that its actor exists.
-	now := timestamppb.Now()
+	now := timestamppb.New(s.now())
 	task.Metadata.CreateTime = now
 	task.Metadata.Uid = uuid.NewString()
 	task.Metadata.UpdateTime = now
@@ -254,6 +340,17 @@ func (s *Server) CreateTask(ctx context.Context, req *v1alpha1.CreateTaskRequest
 	if err := s.saveTask(ctx, task); err != nil {
 		s.deleteFailedCreate(ctx, task)
 		return nil, status.Errorf(codes.Internal, "saving task: %v", err)
+	}
+	if agent != nil {
+		if agent.Status == nil {
+			agent.Status = &v1alpha1.AgentStatus{}
+		}
+		agent.Status.TotalTasks++
+		if err := s.updateAgent(ctx, atespace, agentName, agent.Status); err != nil {
+			s.deleteFailedCreate(ctx, task)
+			_ = s.deleteStoredTask(context.WithoutCancel(ctx), atespace, taskName)
+			return nil, status.Errorf(codes.Internal, "updating agent total_tasks: %v", err)
+		}
 	}
 
 	// Report the actor as it is now, as GetTask would.
@@ -281,21 +378,102 @@ func (s *Server) DeleteTask(ctx context.Context, req *v1alpha1.DeleteTaskRequest
 	if err != nil {
 		return nil, err
 	}
-	defer unlock()
 
 	// Mark the task with delete_time while actor cleanup is in progress.
 	if task.Metadata == nil {
 		task.Metadata = &v1alpha1.ObjectMeta{Atespace: atespace, Name: req.Name}
 	}
-	task.Metadata.DeleteTime = timestamppb.Now()
-	if err := s.saveTask(ctx, task); err != nil {
-		return nil, status.Errorf(codes.Internal, "updating task delete_time: %v", err)
+	if task.Metadata.DeleteTime == nil {
+		task.Metadata.DeleteTime = timestamppb.New(s.now())
+		if err := s.saveTask(ctx, task); err != nil {
+			unlock()
+			return nil, status.Errorf(codes.Internal, "updating task delete_time: %v", err)
+		}
 	}
 
-	if err := s.deleteTask(ctx, task); err != nil {
+	if !req.GetCascade() {
+		defer unlock()
+		if err := s.deleteTask(ctx, task); err != nil {
+			return nil, err
+		}
+		return &emptypb.Empty{}, nil
+	}
+
+	// Release root lock before collecting and deleting descendants bottom-up
+	// (leaves first) so we never hold two task locks in arbitrary order.
+	unlock()
+
+	descendants, err := s.collectDescendantsBottomUp(ctx, atespace, req.Name)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "collecting descendant tasks of %q: %v", req.Name, err)
+	}
+	for _, desc := range descendants {
+		dName := desc.GetMetadata().GetName()
+		dTask, dUnlock, err := s.lockStoredTask(ctx, atespace, dName)
+		if status.Code(err) == codes.NotFound {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if dTask.Metadata.DeleteTime == nil {
+			dTask.Metadata.DeleteTime = timestamppb.New(s.now())
+			if err := s.saveTask(ctx, dTask); err != nil {
+				dUnlock()
+				return nil, status.Errorf(codes.Internal, "updating descendant task %q delete_time: %v", dName, err)
+			}
+		}
+		delErr := s.deleteTask(ctx, dTask)
+		dUnlock()
+		if delErr != nil {
+			return nil, delErr
+		}
+	}
+
+	rootTask, rootUnlock, err := s.lockStoredTask(ctx, atespace, req.Name)
+	if status.Code(err) == codes.NotFound {
+		return &emptypb.Empty{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rootUnlock()
+	if err := s.deleteTask(ctx, rootTask); err != nil {
 		return nil, err
 	}
 	return &emptypb.Empty{}, nil
+}
+
+// collectDescendantsBottomUp finds all transitive descendants of rootName in
+// atespace and returns them ordered leaves-first.
+func (s *Server) collectDescendantsBottomUp(ctx context.Context, atespace, rootName string) ([]*v1alpha1.Task, error) {
+	all, err := s.listAllStoredTasks(ctx, atespace, store.TaskFilter{})
+	if err != nil {
+		return nil, err
+	}
+	childrenOf := make(map[string][]*v1alpha1.Task)
+	for _, t := range all {
+		if p := t.GetSpec().GetParentTask(); p != "" {
+			childrenOf[p] = append(childrenOf[p], t)
+		}
+	}
+	var descendants []*v1alpha1.Task
+	visited := map[string]bool{rootName: true}
+	queue := []string{rootName}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, child := range childrenOf[cur] {
+			cName := child.GetMetadata().GetName()
+			if visited[cName] {
+				continue
+			}
+			visited[cName] = true
+			descendants = append(descendants, child)
+			queue = append(queue, cName)
+		}
+	}
+	return sortTasksBottomUp(descendants), nil
 }
 
 func (s *Server) SuspendTask(ctx context.Context, req *v1alpha1.SuspendTaskRequest) (*v1alpha1.Task, error) {
@@ -321,7 +499,13 @@ func (s *Server) SuspendTask(ctx context.Context, req *v1alpha1.SuspendTaskReque
 	if err != nil {
 		return nil, err
 	}
-	if err := s.taskManager.Suspend(ctx, task, ws, gw); err != nil {
+	var workerProfile *v1alpha1.Profile
+	if agentName := task.GetSpec().GetAgent(); agentName != "" {
+		if ag, agErr := s.store.GetAgent(ctx, atespace, agentName); agErr == nil {
+			workerProfile = ag.GetSpec().GetWorkerProfile()
+		}
+	}
+	if err := s.taskManager.SuspendWithFallbackProfile(ctx, task, ws, gw, workerProfile); err != nil {
 		return nil, substrateError(err, "suspending task on substrate")
 	}
 	if err := s.clearStoredTaskState(ctx, task); err != nil {
@@ -339,6 +523,24 @@ func (s *Server) ResumeTask(ctx context.Context, req *v1alpha1.ResumeTaskRequest
 	}
 	atespace := atespaceOrDefault(req.Atespace)
 
+	// Peek stored task to enforce global lock order (agent -> task) whenever
+	// the task binds an Agent. Task.spec is immutable, so spec.agent cannot change.
+	peek, err := s.getStoredTask(ctx, atespace, req.Name)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, status.Errorf(codes.NotFound, "task %q not found in atespace %q", req.Name, atespace)
+		}
+		return nil, status.Errorf(codes.Internal, "getting task: %v", err)
+	}
+	agentName := peek.GetSpec().GetAgent()
+	if agentName != "" {
+		agentUnlock, err := s.locker.Lock(ctx, "agent", atespace, agentName)
+		if err != nil {
+			return nil, status.Errorf(codes.Aborted, "locking agent %s/%s: %v", atespace, agentName, err)
+		}
+		defer agentUnlock()
+	}
+
 	task, unlock, err := s.lockStoredTask(ctx, atespace, req.Name)
 	if err != nil {
 		return nil, err
@@ -349,6 +551,44 @@ func (s *Server) ResumeTask(ctx context.Context, req *v1alpha1.ResumeTaskRequest
 		task.Status = &v1alpha1.TaskStatus{}
 	}
 
+	// Fail closed on Task budget.
+	if err := s.checkTaskBudgetLocked(ctx, task); err != nil {
+		return nil, err
+	}
+
+	var (
+		agent         *v1alpha1.Agent
+		workerProfile *v1alpha1.Profile
+	)
+	if agentName != "" {
+		agent, err = s.store.GetAgent(ctx, atespace, agentName)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, status.Errorf(codes.FailedPrecondition, "agent %q not found in atespace %q", agentName, atespace)
+		}
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "getting agent %q: %v", agentName, err)
+		}
+		if agent.GetMetadata().GetDeleteTime() != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "agent %q is being deleted", agentName)
+		}
+		// Fail closed on Agent budget.
+		if err := s.checkAgentBudgetLocked(ctx, agent); err != nil {
+			return nil, err
+		}
+		// Enforce Agent max_concurrent_tasks imperatively; return ResourceExhausted
+		// directly (never routed through substrateError / recordFailure).
+		if maxConc := agent.GetSpec().GetBudget().GetMaxConcurrentTasks(); maxConc > 0 {
+			activeOthers, err := s.countActiveTasksForAgent(ctx, atespace, agentName, req.Name)
+			if err != nil {
+				return nil, status.Errorf(codes.Internal, "counting active tasks for agent %q: %v", agentName, err)
+			}
+			if activeOthers >= int(maxConc) {
+				return nil, status.Errorf(codes.ResourceExhausted, "agent %q concurrency limit reached (%d/%d active tasks)", agentName, activeOthers, maxConc)
+			}
+		}
+		workerProfile = agent.GetSpec().GetWorkerProfile()
+	}
+
 	ws, err := s.fetchWorkspace(ctx, atespace, task)
 	if err != nil {
 		return nil, err
@@ -357,9 +597,34 @@ func (s *Server) ResumeTask(ctx context.Context, req *v1alpha1.ResumeTaskRequest
 	if err != nil {
 		return nil, err
 	}
-	if err := s.taskManager.Resume(ctx, task, ws, gw); err != nil {
+	if err := s.taskManager.ResumeWithFallbackProfile(ctx, task, ws, gw, workerProfile); err != nil {
 		return nil, s.recordFailure(ctx, task, "resuming", err)
 	}
+
+	// Stamp Agent budget_deadline once on first resume if not yet set.
+	if agent != nil && s.stampAgentBudgetDeadline(agent) {
+		if err := s.updateAgent(ctx, atespace, agentName, agent.Status); err != nil {
+			return nil, status.Errorf(codes.Internal, "updating agent budget deadline: %v", err)
+		}
+	}
+
+	// Stamp Task budget_deadline once on first resume, capped by Agent's deadline.
+	if task.Status.BudgetDeadline == nil {
+		var deadline time.Time
+		if maxWC := task.GetSpec().GetBudget().GetMaxWallClock(); maxWC != nil && maxWC.AsDuration() > 0 {
+			deadline = s.now().Add(maxWC.AsDuration())
+		}
+		if agent != nil && agent.GetStatus().GetBudgetDeadline() != nil {
+			agentDeadline := agent.GetStatus().GetBudgetDeadline().AsTime()
+			if deadline.IsZero() || agentDeadline.Before(deadline) {
+				deadline = agentDeadline
+			}
+		}
+		if !deadline.IsZero() {
+			task.Status.BudgetDeadline = timestamppb.New(deadline)
+		}
+	}
+
 	if err := s.clearStoredTaskState(ctx, task); err != nil {
 		return nil, err
 	}
@@ -472,27 +737,39 @@ func (s *Server) getTask(ctx context.Context, atespace, name string) (*v1alpha1.
 	return task, nil
 }
 
-// listTasks returns a page of tasks with their Substrate-owned status filled
-// in, using one ListActors call per atespace.
-func (s *Server) listTasks(ctx context.Context, atespace string, limit, offset int64) ([]*v1alpha1.Task, error) {
-	tasks, err := s.store.ListTasks(ctx, atespace, store.TaskFilter{}, limit, offset)
+// listStoredTasks returns a filtered page of tasks directly from the store
+// without overlaying live Substrate actor status.
+func (s *Server) listStoredTasks(ctx context.Context, atespace string, filter store.TaskFilter, limit, offset int64) ([]*v1alpha1.Task, error) {
+	return s.store.ListTasks(ctx, atespace, filter, limit, offset)
+}
+
+func (s *Server) saveTaskForkTag(ctx context.Context, atespace, taskName, tagName string) error {
+	return s.store.SaveTaskForkTag(ctx, atespace, taskName, tagName)
+}
+
+func (s *Server) getTaskForkTag(ctx context.Context, atespace, taskName string) (string, error) {
+	return s.store.GetTaskForkTag(ctx, atespace, taskName)
+}
+
+func (s *Server) deleteTaskForkTag(ctx context.Context, atespace, taskName string) error {
+	return s.store.DeleteTaskForkTag(ctx, atespace, taskName)
+}
+
+func (s *Server) deleteStoredTask(ctx context.Context, atespace, name string) error {
+	return s.store.DeleteTask(ctx, atespace, name)
+}
+
+// listTasks returns a filtered page of tasks with their Substrate-owned status
+// filled in using bounded concurrent per-task GetActor calls (#520) rather than
+// listing every actor in the atespace.
+func (s *Server) listTasks(ctx context.Context, atespace string, filter store.TaskFilter, limit, offset int64) ([]*v1alpha1.Task, error) {
+	tasks, err := s.store.ListTasks(ctx, atespace, filter, limit, offset)
 	if err != nil {
 		return tasks, err
 	}
-	byAtespace := make(map[string][]*v1alpha1.Task)
-	for _, t := range tasks {
-		ns := t.GetMetadata().GetAtespace()
-		byAtespace[ns] = append(byAtespace[ns], t)
-	}
-	for ns, group := range byAtespace {
-		actors, err := s.substrate.ListActors(ctx, ns)
-		byName := make(map[string]*ateapipb.Actor, len(actors))
-		for _, a := range actors {
-			byName[a.GetMetadata().GetName()] = a
-		}
-		for _, t := range group {
-			setActorStatus(t, byName[t.GetMetadata().GetName()], err)
-		}
+	results := s.fetchActorsBounded(ctx, tasks)
+	for i, t := range tasks {
+		setActorStatus(t, results[i].actor, results[i].err)
 	}
 	return tasks, nil
 }
@@ -535,11 +812,16 @@ func storedStatus(st *v1alpha1.TaskStatus) *v1alpha1.TaskStatus {
 	return out
 }
 
-// deleteTask removes a task's actor and templates from Substrate, then its
-// record from the store. It returns a gRPC status error.
+// deleteTask removes a task's actor and templates from Substrate, then any
+// temporary internal fork snapshot Tag (strictly AFTER actor deletion), then
+// its record from the store. It returns a gRPC status error.
 func (s *Server) deleteTask(ctx context.Context, task *v1alpha1.Task) error {
 	atespace := task.GetMetadata().GetAtespace()
 	name := task.GetMetadata().GetName()
+	forkTag, tagErr := s.getTaskForkTag(ctx, atespace, name)
+	if tagErr != nil && !errors.Is(tagErr, store.ErrNotFound) {
+		return status.Errorf(codes.Internal, "looking up internal fork tag for task %s/%s: %v", atespace, name, tagErr)
+	}
 	if err := s.taskManager.DeleteTask(ctx, task); err != nil {
 		if errors.Is(err, context.Canceled) {
 			return status.Error(codes.Canceled, err.Error())
@@ -551,6 +833,16 @@ func (s *Server) deleteTask(ctx context.Context, task *v1alpha1.Task) error {
 			return err
 		}
 		return status.Errorf(codes.Internal, "cleaning up substrate resources for task %s/%s: %v", atespace, name, err)
+	}
+	if forkTag != "" {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		if err := s.taskManager.DeleteForkTag(cleanCtx, atespace, forkTag); err != nil {
+			slog.Warn("could not delete internal fork tag after actor deletion", "atespace", atespace, "task", name, "tag", forkTag, "error", err)
+		}
+		if err := s.deleteTaskForkTag(cleanCtx, atespace, name); err != nil {
+			slog.Warn("could not remove internal fork tag record", "atespace", atespace, "task", name, "error", err)
+		}
 	}
 	if err := s.store.DeleteTask(ctx, atespace, name); err != nil {
 		return status.Errorf(codes.Internal, "deleting task record: %v", err)

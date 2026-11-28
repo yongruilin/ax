@@ -46,8 +46,18 @@ import (
 //     of workspaceProfile (if non-empty) so the task runs on the Workspace's
 //     pre-warmed profile, or returns an empty Profile when both are empty.
 func EffectiveProfile(workspaceProfile, taskProfile *v1alpha1.Profile) *v1alpha1.Profile {
+	return EffectiveTaskProfile(workspaceProfile, nil, taskProfile)
+}
+
+// EffectiveTaskProfile selects the compute Profile for a Task as a whole unit
+// (never field-merged) with precedence:
+// Task.spec.profile > Agent.spec.worker_profile > Workspace.spec.profile.
+func EffectiveTaskProfile(workspaceProfile, agentWorkerProfile, taskProfile *v1alpha1.Profile) *v1alpha1.Profile {
 	if !isProfileEmpty(taskProfile) {
 		return proto.Clone(taskProfile).(*v1alpha1.Profile)
+	}
+	if !isProfileEmpty(agentWorkerProfile) {
+		return proto.Clone(agentWorkerProfile).(*v1alpha1.Profile)
 	}
 	if !isProfileEmpty(workspaceProfile) {
 		return proto.Clone(workspaceProfile).(*v1alpha1.Profile)

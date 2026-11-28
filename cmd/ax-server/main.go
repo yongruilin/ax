@@ -146,14 +146,20 @@ func main() {
 		RunnerImage: runnerVolumeImage,
 	})
 	manager.WorkspaceManager = workspaces
+	agents := controller.NewAgentManager(subClient, backend, controller.AgentManagerOptions{
+		RouterURL:         routerURL,
+		RunnerVolumeImage: runnerVolumeImage,
+	})
 	srv := server.NewServer(backend, manager, server.Options{
 		Locker:           backend,
 		WorkspaceManager: workspaces,
+		AgentManager:     agents,
 	})
 
 	httpServer := &http.Server{
-		Addr:    listenAddr,
-		Handler: srv.Handler(),
+		Addr:              listenAddr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
 	}
 	httpServer.Protocols = new(http.Protocols)
 	httpServer.Protocols.SetHTTP1(true)
@@ -161,6 +167,10 @@ func main() {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+
+	enforcer := controller.NewBudgetEnforcer(backend, srv)
+	enforcer.Start(ctx)
+	defer enforcer.Stop()
 
 	go func() {
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
