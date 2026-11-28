@@ -22,6 +22,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -61,8 +62,26 @@ func TestFormatCLIError(t *testing.T) {
 		{
 			name:         "permission denied ceiling",
 			err:          fmt.Errorf("creating task: %w", status.Error(codes.PermissionDenied, "gateway wide-gw exceeds ceiling platform-gw")),
-			wantContains: []string{"Policy denied:", "gateway wide-gw exceeds ceiling platform-gw", "Next:", "ax describe agent"},
+			wantContains: []string{"Policy denied:", "gateway wide-gw exceeds ceiling platform-gw", "Next:", "--gateway=agent"},
 			wantAbsent:   []string{"rpc error:"},
+		},
+		{
+			name:         "permission denied workspace mismatch",
+			err:          fmt.Errorf("creating task: %w", status.Error(codes.PermissionDenied, `task workspace "other-ws" does not match agent "code-review" workspace "repo-ws"`)),
+			wantContains: []string{"Policy denied:", "does not match agent", "omit spec.workspace"},
+			wantAbsent:   []string{"rpc error:", "--gateway=agent"},
+		},
+		{
+			name:         "permission denied parent agent mismatch",
+			err:          fmt.Errorf("creating task: %w", status.Error(codes.PermissionDenied, `parent task "t1" belongs to agent "a1", not "a2"`)),
+			wantContains: []string{"Policy denied:", `belongs to agent "a1"`, "ax describe task <parent>"},
+			wantAbsent:   []string{"rpc error:", "--gateway=agent"},
+		},
+		{
+			name:         "permission denied generic",
+			err:          status.Error(codes.PermissionDenied, "forbidden operation"),
+			wantContains: []string{"Policy denied:", "forbidden operation", "ax describe agent <name>"},
+			wantAbsent:   []string{"rpc error:", "--gateway=agent"},
 		},
 		{
 			name:         "resource exhausted concurrency cap",
@@ -693,22 +712,37 @@ func (s *stubAXServer) DeleteTask(_ context.Context, req *v1alpha1.DeleteTaskReq
 	return &emptypb.Empty{}, nil
 }
 
+func captureOutputs(t *testing.T, fn func() error) (stdoutStr, stderrStr string, err error) {
+	t.Helper()
+	outFile, err := os.CreateTemp(t.TempDir(), "stdout")
+	if err != nil {
+		t.Fatal(err)
+	}
+	errFile, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	origOut, origErr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = outFile, errFile
+	runErr := fn()
+	os.Stdout, os.Stderr = origOut, origErr
+	_ = outFile.Close()
+	_ = errFile.Close()
+	outData, err := os.ReadFile(outFile.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	errData, err := os.ReadFile(errFile.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(outData), string(errData), runErr
+}
+
 func captureStdout(t *testing.T, fn func() error) (string, error) {
 	t.Helper()
-	f, err := os.CreateTemp(t.TempDir(), "stdout")
-	if err != nil {
-		t.Fatal(err)
-	}
-	stdout := os.Stdout
-	os.Stdout = f
-	runErr := fn()
-	os.Stdout = stdout
-	_ = f.Close()
-	data, err := os.ReadFile(f.Name())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(data), runErr
+	out, _, err := captureOutputs(t, fn)
+	return out, err
 }
 
 func TestCLIVerbsAgainstStubServer(t *testing.T) {
@@ -742,8 +776,8 @@ func TestCLIVerbsAgainstStubServer(t *testing.T) {
 		t.Errorf("--dry-run task = %+v, want resolved gateway=platform-ai-gw and agent=code-review", &roundTrip)
 	}
 
-	// 2. ax run with --agent and omitted --gateway launches zero-egress AND prints default-deny heads-up.
-	out, err := captureStdout(t, func() error {
+	// 2. ax run with --agent and omitted --gateway launches zero-egress AND prints default-deny heads-up on stderr (stdout stays terse).
+	out, stderrOut, err := captureOutputs(t, func() error {
 		return runTaskRun(addr, "default", []string{"--agent", "code-review", "--session", "sess-9", "--", "sh", "-c", "echo hi"})
 	})
 	if err != nil {
@@ -756,16 +790,20 @@ func TestCLIVerbsAgainstStubServer(t *testing.T) {
 	if !strings.HasPrefix(autoName, "run-") {
 		t.Errorf("expected auto-generated run-<8hex> name, got %q", autoName)
 	}
-	wantHeadsUp := `Egress: none (default-deny). Pass --gateway=agent (or --gateway <name>) to grant access under ceiling "platform-ai-gw".`
-	if !strings.Contains(out, wantHeadsUp) {
-		t.Errorf("expected default-deny heads-up %q in output:\n%s", wantHeadsUp, out)
+	wantStdout := fmt.Sprintf("task.ax.io/%s created\ntask.ax.io/%s resumed\n", autoName, autoName)
+	if out != wantStdout {
+		t.Errorf("runTaskRun stdout = %q, want terse %q", out, wantStdout)
 	}
-	if !strings.Contains(out, "Next:") {
-		t.Errorf("expected Next: commands in output:\n%s", out)
+	wantHeadsUp := `Egress: none (default-deny). Pass --gateway=agent (or --gateway <name>) to grant access under ceiling "platform-ai-gw".`
+	if !strings.Contains(stderrOut, wantHeadsUp) {
+		t.Errorf("expected default-deny heads-up %q on stderr:\n%s", wantHeadsUp, stderrOut)
+	}
+	if !strings.Contains(stderrOut, "Next:") {
+		t.Errorf("expected Next: commands on stderr:\n%s", stderrOut)
 	}
 
 	// 3. ax fork task --gateway none --resume -- <cmd>
-	out, err = captureStdout(t, func() error {
+	out, stderrOut, err = captureOutputs(t, func() error {
 		return runFork(addr, "default", []string{"task", autoName, "fork-clean", "--gateway", "none", "--budget", "5m", "--resume", "--", "go", "test", "./..."})
 	})
 	if err != nil {
@@ -774,12 +812,16 @@ func TestCLIVerbsAgainstStubServer(t *testing.T) {
 	if stub.lastForkTask == nil || !stub.lastForkTask.GetClearGateway() || stub.lastForkTask.GetGateway() != nil {
 		t.Fatalf("expected ForkTaskRequest with ClearGateway=true, got %+v", stub.lastForkTask)
 	}
-	if !strings.Contains(out, "zero-egress clean room") {
-		t.Errorf("expected zero-egress notice in fork output:\n%s", out)
+	wantForkStdout := fmt.Sprintf("task.ax.io/fork-clean forked from %s\ntask.ax.io/fork-clean resumed\n", autoName)
+	if out != wantForkStdout {
+		t.Errorf("runFork stdout = %q, want terse %q", out, wantForkStdout)
+	}
+	if !strings.Contains(stderrOut, "zero-egress clean room") {
+		t.Errorf("expected zero-egress notice on fork stderr:\n%s", stderrOut)
 	}
 
 	// 4. ax verify task --timeout 5m -- <cmd>
-	out, err = captureStdout(t, func() error {
+	out, stderrOut, err = captureOutputs(t, func() error {
 		return runVerify(addr, "default", []string{"task", autoName, "--name", "verify-1", "--timeout", "5m", "--", "go", "test", "./..."})
 	})
 	if err != nil {
@@ -789,8 +831,12 @@ func TestCLIVerbsAgainstStubServer(t *testing.T) {
 		stub.lastForkTask.GetBudget().GetMaxWallClock().AsDuration() != 5*time.Minute {
 		t.Fatalf("unexpected verify ForkTaskRequest: %+v", stub.lastForkTask)
 	}
-	if !strings.Contains(out, "task.ax.io/verify-1 forked from "+autoName+" (verifier)") || !strings.Contains(out, "task.ax.io/verify-1 resumed") {
-		t.Errorf("unexpected verify output:\n%s", out)
+	wantVerifyStdout := fmt.Sprintf("task.ax.io/verify-1 forked from %s (verifier)\ntask.ax.io/verify-1 resumed\n", autoName)
+	if out != wantVerifyStdout {
+		t.Errorf("runVerify stdout = %q, want terse %q", out, wantVerifyStdout)
+	}
+	if !strings.Contains(stderrOut, "zero-egress clean room") || !strings.Contains(stderrOut, "Next:") {
+		t.Errorf("expected zero-egress notice and Next: on verify stderr:\n%s", stderrOut)
 	}
 
 	// 5. ax get tasks --agent --session -l --tree
@@ -997,16 +1043,19 @@ spec:
 		t.Fatalf("expected dry-check not stored, got err=%v", err)
 	}
 
-	// 4. ax run with omitted --gateway -> zero egress + default-deny heads-up.
-	out, err = captureStdout(t, func() error {
+	// 4. ax run with omitted --gateway -> zero egress + default-deny heads-up on stderr.
+	out, stderrOut, err := captureOutputs(t, func() error {
 		return runTaskRun(addr, "default", []string{"worker-1", "--agent", "code-review", "--session", "sess-e2e", "-l", "stage=build", "--", "sh", "-c", "echo w1"})
 	})
 	if err != nil {
-		t.Fatalf("ax run(default-deny) error: %v\n%s", err, out)
+		t.Fatalf("ax run(default-deny) error: %v\n%s\n%s", err, out, stderrOut)
+	}
+	if out != "task.ax.io/worker-1 created\ntask.ax.io/worker-1 resumed\n" {
+		t.Errorf("expected terse stdout, got %q", out)
 	}
 	wantHeadsUp := `Egress: none (default-deny). Pass --gateway=agent (or --gateway <name>) to grant access under ceiling "ceiling-gw".`
-	if !strings.Contains(out, wantHeadsUp) {
-		t.Errorf("expected default-deny heads-up in output:\n%s", out)
+	if !strings.Contains(stderrOut, wantHeadsUp) {
+		t.Errorf("expected default-deny heads-up on stderr:\n%s", stderrOut)
 	}
 
 	// 5. ax run with --gateway=agent + auto-generated name.
@@ -1046,14 +1095,14 @@ spec:
 	if _, err := captureStdout(t, func() error { return runSuspend(addr, "default", []string{"task", "worker-1"}) }); err != nil {
 		t.Fatalf("runSuspend(worker-1) error: %v", err)
 	}
-	out, err = captureStdout(t, func() error {
+	out, stderrOut, err = captureOutputs(t, func() error {
 		return runVerify(addr, "default", []string{"task", "worker-1", "--name", "worker-1-verify", "--timeout", "5m", "--", "sh", "-c", "echo verified"})
 	})
 	if err != nil {
-		t.Fatalf("runVerify(worker-1) error: %v\n%s", err, out)
+		t.Fatalf("runVerify(worker-1) error: %v\n%s\n%s", err, out, stderrOut)
 	}
-	if !strings.Contains(out, "zero-egress clean room") {
-		t.Errorf("expected zero-egress notice:\n%s", out)
+	if !strings.Contains(stderrOut, "zero-egress clean room") {
+		t.Errorf("expected zero-egress notice on stderr:\n%s", stderrOut)
 	}
 	vTask, err := st.GetTask(t.Context(), "default", "worker-1-verify")
 	if err != nil || vTask.GetSpec().GetGateway() != nil || vTask.GetSpec().GetParentTask() != "worker-1" || vTask.GetMetadata().GetLabels()["ax.io/role"] != "verifier" {
@@ -1146,5 +1195,153 @@ spec:
 	}
 	if _, err := captureStdout(t, func() error { return runDelete(addr, "default", []string{"agent", "swarm-orch"}) }); err != nil {
 		t.Fatalf("delete sibling agent error: %v", err)
+	}
+}
+
+func TestParseLifecycleTarget(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     []string
+		wantKind string
+		wantName string
+		wantErr  string
+	}{
+		{name: "task explicit", args: []string{"task", "w1"}, wantKind: v1alpha1.KindTask, wantName: "w1"},
+		{name: "tasks plural", args: []string{"tasks", "w1"}, wantKind: v1alpha1.KindTask, wantName: "w1"},
+		{name: "agent explicit", args: []string{"agent", "code-review"}, wantKind: v1alpha1.KindAgent, wantName: "code-review"},
+		{name: "agents plural", args: []string{"agents", "code-review"}, wantKind: v1alpha1.KindAgent, wantName: "code-review"},
+		{name: "legacy shorthand task name", args: []string{"my-task"}, wantKind: v1alpha1.KindTask, wantName: "my-task"},
+		{name: "no args", args: nil, wantErr: "usage: ax suspend <agent|task> <name>"},
+		{name: "missing agent name", args: []string{"agent"}, wantErr: "missing agent name"},
+		{name: "missing task name", args: []string{"task"}, wantErr: "missing task name"},
+		{name: "unsupported workspace single", args: []string{"workspace"}, wantErr: "unsupported kind"},
+		{name: "unsupported workspace with name", args: []string{"workspace", "foo"}, wantErr: "unsupported kind"},
+		{name: "unknown flag", args: []string{"--bogus"}, wantErr: "unknown flag"},
+		{name: "flag as name", args: []string{"task", "--bogus"}, wantErr: "unknown flag"},
+		{name: "too many args", args: []string{"task", "a", "b"}, wantErr: "too many arguments"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			kind, name, err := parseLifecycleTarget("suspend", tc.args)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("parseLifecycleTarget(%q) = (%q, %q, %v), want error containing %q", tc.args, kind, name, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || kind != tc.wantKind || name != tc.wantName {
+				t.Fatalf("parseLifecycleTarget(%q) = (%q, %q, %v), want (%q, %q, nil)", tc.args, kind, name, err, tc.wantKind, tc.wantName)
+			}
+		})
+	}
+}
+
+func TestCLIHelpAndParseErrorsOffline(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "ax")
+	if out, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
+		t.Fatalf("building ax binary: %v\n%s", err, out)
+	}
+	emptyHome := t.TempDir()
+	baseEnv := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + emptyHome,
+		"AX_HOME=" + emptyHome,
+		"KUBECONFIG=" + filepath.Join(emptyHome, "nonexistent-kubeconfig"),
+	}
+
+	runCLI := func(args ...string) (stdout, stderr string, exitCode int) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, binary, args...)
+		cmd.Env = baseEnv
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		err := cmd.Run()
+		if err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				exitCode = exitErr.ExitCode()
+			} else {
+				t.Fatalf("running ax %v: %v", args, err)
+			}
+		}
+		return outBuf.String(), errBuf.String(), exitCode
+	}
+
+	helpCases := []struct {
+		name         string
+		args         []string
+		wantStdout   []string
+		absentStdout []string
+	}{
+		{name: "top-level --help", args: []string{"--help"}, wantStdout: []string{"AX CLI", "Available Commands:"}},
+		{name: "top-level -h", args: []string{"-h"}, wantStdout: []string{"AX CLI", "Available Commands:"}},
+		{name: "get --help", args: []string{"get", "--help"}, wantStdout: []string{"ax get <agent|task|workspace|gateway|model>", "ax get workspaces", "ax get gateways", "ax get models"}, absentStdout: []string{"ax apply -f"}},
+		{name: "get tasks --help", args: []string{"get", "tasks", "--help"}, wantStdout: []string{"ax get tasks [flags]", "--tree", "--agent"}},
+		{name: "get agents --help", args: []string{"get", "agents", "--help"}, wantStdout: []string{"ax get agents", "ax describe agent"}},
+		{name: "describe --help", args: []string{"describe", "--help"}, wantStdout: []string{"ax describe <agent|task|workspace|gateway|model> <name>", "ax describe workspace", "ax describe gateway", "ax describe model"}},
+		{name: "describe task --help", args: []string{"describe", "task", "--help"}, wantStdout: []string{"ax describe task <name>"}, absentStdout: []string{"ax get tasks"}},
+		{name: "describe agent --help", args: []string{"describe", "agent", "--help"}, wantStdout: []string{"ax describe agent <name>"}},
+		{name: "describe workspace --help", args: []string{"describe", "workspace", "--help"}, wantStdout: []string{"ax describe <agent|task|workspace|gateway|model> <name>"}},
+		{name: "suspend --help", args: []string{"suspend", "--help"}, wantStdout: []string{"ax suspend <agent|task> <name>", "ax suspend task", "ax suspend agent"}},
+		{name: "suspend task --help", args: []string{"suspend", "task", "--help"}, wantStdout: []string{"ax suspend <agent|task> <name>"}},
+		{name: "suspend agent --help", args: []string{"suspend", "agent", "--help"}, wantStdout: []string{"ax suspend <agent|task> <name>"}},
+		{name: "resume --help", args: []string{"resume", "--help"}, wantStdout: []string{"ax resume <agent|task> <name>", "ax resume task", "ax resume agent"}},
+		{name: "resume task --help", args: []string{"resume", "task", "--help"}, wantStdout: []string{"ax resume <agent|task> <name>"}},
+		{name: "resume agent --help", args: []string{"resume", "agent", "--help"}, wantStdout: []string{"ax resume <agent|task> <name>"}},
+	}
+
+	for _, tc := range helpCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, code := runCLI(tc.args...)
+			if code != 0 {
+				t.Fatalf("ax %v exited %d, want 0\nstdout:\n%s\nstderr:\n%s", tc.args, code, stdout, stderr)
+			}
+			if stderr != "" {
+				t.Errorf("ax %v wrote unexpected stderr: %q", tc.args, stderr)
+			}
+			for _, want := range tc.wantStdout {
+				if !strings.Contains(stdout, want) {
+					t.Errorf("ax %v stdout missing %q:\n%s", tc.args, want, stdout)
+				}
+			}
+			for _, absent := range tc.absentStdout {
+				if strings.Contains(stdout, absent) {
+					t.Errorf("ax %v stdout should not contain %q:\n%s", tc.args, absent, stdout)
+				}
+			}
+		})
+	}
+
+	errCases := []struct {
+		name       string
+		args       []string
+		wantStderr []string
+	}{
+		{name: "run bogus flag keeps stdout clean", args: []string{"run", "--bogus-flag"}, wantStderr: []string{"Usage:", "Error:"}},
+		{name: "fork missing args keeps stdout clean", args: []string{"fork", "only-one"}, wantStderr: []string{"Usage:", "Error:"}},
+		{name: "verify missing command keeps stdout clean", args: []string{"verify", "task", "w1"}, wantStderr: []string{"Usage:", "Error:", "missing verification command"}},
+		{name: "suspend missing agent name", args: []string{"suspend", "agent"}, wantStderr: []string{"ax suspend <agent|task> <name>", "missing agent name"}},
+		{name: "suspend unsupported workspace", args: []string{"suspend", "workspace", "foo"}, wantStderr: []string{"ax suspend <agent|task> <name>", "unsupported kind"}},
+		{name: "resume missing task name", args: []string{"resume", "task"}, wantStderr: []string{"ax resume <agent|task> <name>", "missing task name"}},
+	}
+
+	for _, tc := range errCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, code := runCLI(tc.args...)
+			if code != 1 {
+				t.Fatalf("ax %v exited %d, want 1\nstdout:\n%s\nstderr:\n%s", tc.args, code, stdout, stderr)
+			}
+			if stdout != "" {
+				t.Errorf("ax %v must not pollute stdout on parse error, got %q", tc.args, stdout)
+			}
+			for _, want := range tc.wantStderr {
+				if !strings.Contains(stderr, want) {
+					t.Errorf("ax %v stderr missing %q:\n%s", tc.args, want, stderr)
+				}
+			}
+		})
 	}
 }

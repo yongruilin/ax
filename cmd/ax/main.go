@@ -58,6 +58,10 @@ func main() {
 	)
 
 	if cmd == "" {
+		if len(cleanArgs) > 0 && (cleanArgs[0] == "-h" || cleanArgs[0] == "--help") {
+			printUsage()
+			return
+		}
 		printUsage()
 		os.Exit(1)
 	}
@@ -114,31 +118,19 @@ func main() {
 		// Answer help and usage errors before resolving the server, which may
 		// start a port-forward to the cluster.
 		if _, _, help, err := parseSSHArgs(cleanArgs); help || err != nil {
-			fmt.Println(sshUsage)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-				os.Exit(1)
-			}
+			exitUsage(sshUsage, err)
 			return
 		}
 	case "promote":
 		// As for ssh, answer help and usage errors before resolving a server.
 		if flags, err := parsePromoteArgs(cleanArgs); flags.help || err != nil {
-			fmt.Println(promoteUsage)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-				os.Exit(1)
-			}
+			exitUsage(promoteUsage, err)
 			return
 		}
 	case "run":
 		flags, err := parseRunArgs(cleanArgs)
 		if flags.help || err != nil {
-			fmt.Println(runUsage)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-				os.Exit(1)
-			}
+			exitUsage(runUsage, err)
 			return
 		}
 		if flags.dryRun && !strings.EqualFold(flags.gateway, "agent") {
@@ -150,59 +142,40 @@ func main() {
 		}
 	case "fork":
 		if flags, err := parseForkArgs(cleanArgs); flags.help || err != nil {
-			fmt.Println(forkUsage)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-				os.Exit(1)
-			}
+			exitUsage(forkUsage, err)
 			return
 		}
 	case "verify":
 		if flags, err := parseVerifyArgs(cleanArgs); flags.help || err != nil {
-			fmt.Println(verifyUsage)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-				os.Exit(1)
-			}
+			exitUsage(verifyUsage, err)
 			return
 		}
 	case "get":
-		if handled, err := checkGetHelp(cleanArgs); handled || err != nil {
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-				os.Exit(1)
-			}
+		if usage, handled, err := checkGetHelp(cleanArgs); handled || err != nil {
+			exitUsage(usage, err)
 			return
 		}
 	case "describe":
-		if len(cleanArgs) > 0 && (cleanArgs[0] == "-h" || cleanArgs[0] == "--help") {
-			fmt.Println(agentHelpUsage)
-			return
-		}
-		if len(cleanArgs) >= 2 && (cleanArgs[1] == "-h" || cleanArgs[1] == "--help") {
-			if cleanArgs[0] == "task" || cleanArgs[0] == "tasks" {
-				fmt.Println(getTasksUsage)
-			} else {
-				fmt.Println(agentHelpUsage)
-			}
+		if usage, handled, err := checkDescribeHelp(cleanArgs); handled || err != nil {
+			exitUsage(usage, err)
 			return
 		}
 	case "delete":
 		if flags, err := parseDeleteArgs(cleanArgs); flags.help || err != nil {
-			fmt.Println(deleteUsage)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-				os.Exit(1)
-			}
+			exitUsage(deleteUsage, err)
 			return
 		}
 	case "suspend", "resume":
-		if len(cleanArgs) > 0 && (cleanArgs[0] == "-h" || cleanArgs[0] == "--help") {
-			fmt.Println(agentHelpUsage)
+		usage := suspendUsage
+		if cmd == "resume" {
+			usage = resumeUsage
+		}
+		if containsHelpFlag(cleanArgs) {
+			fmt.Println(usage)
 			return
 		}
-		if len(cleanArgs) >= 2 && (cleanArgs[0] == "agent" || cleanArgs[0] == "agents") && (cleanArgs[1] == "-h" || cleanArgs[1] == "--help") {
-			fmt.Println(agentHelpUsage)
+		if _, _, err := parseLifecycleTarget(cmd, cleanArgs); err != nil {
+			exitUsage(usage, err)
 			return
 		}
 	}
@@ -602,31 +575,74 @@ func listAll[T any](list func(pageToken string) (page []T, nextPageToken string,
 	}
 }
 
-func checkGetHelp(args []string) (bool, error) {
+func exitUsage(usage string, err error) {
+	if err != nil {
+		fmt.Fprintln(os.Stderr, usage)
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println(usage)
+}
+
+func containsHelpFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "-h" || a == "--help" {
+			return true
+		}
+	}
+	return false
+}
+
+func checkGetHelp(args []string) (usage string, handled bool, err error) {
 	if len(args) == 0 {
-		return false, nil
+		return getUsage, true, errors.New("specify resource to get (e.g. 'ax get agents', 'ax get tasks', or 'ax get task <name>')")
 	}
 	if args[0] == "-h" || args[0] == "--help" {
-		fmt.Println(getTasksUsage)
-		fmt.Println()
-		fmt.Println(agentHelpUsage)
-		return true, nil
+		return getUsage, true, nil
 	}
 	resource := strings.ToLower(args[0])
 	switch resource {
 	case "task", "tasks":
 		flags, err := parseGetTasksArgs(args[1:])
 		if flags.help || err != nil {
-			fmt.Println(getTasksUsage)
-			return true, err
+			return getTasksUsage, true, err
 		}
 	case "agent", "agents":
-		if len(args) >= 2 && (args[1] == "-h" || args[1] == "--help") {
-			fmt.Println(agentHelpUsage)
-			return true, nil
+		if containsHelpFlag(args[1:]) {
+			return agentHelpUsage, true, nil
+		}
+	default:
+		if containsHelpFlag(args[1:]) {
+			return getUsage, true, nil
 		}
 	}
-	return false, nil
+	return "", false, nil
+}
+
+func checkDescribeHelp(args []string) (usage string, handled bool, err error) {
+	if len(args) == 0 {
+		return describeUsage, true, errors.New("usage: ax describe <agent|task|workspace|gateway|model> <name>")
+	}
+	if args[0] == "-h" || args[0] == "--help" {
+		return describeUsage, true, nil
+	}
+	if containsHelpFlag(args[1:]) {
+		switch strings.ToLower(args[0]) {
+		case "agent", "agents":
+			return describeAgentUsage, true, nil
+		case "task", "tasks":
+			return describeTaskUsage, true, nil
+		default:
+			return describeUsage, true, nil
+		}
+	}
+	if len(args) < 2 {
+		return describeUsage, true, errors.New("usage: ax describe <agent|task|workspace|gateway|model> <name>")
+	}
+	return "", false, nil
 }
 
 func runGet(serverURL, atespace string, args []string) error {
@@ -1076,20 +1092,38 @@ func manifestFromArgs(args []string) (data []byte, ok bool, err error) {
 const lifecycleRPCTimeout = 5 * time.Minute
 
 func parseLifecycleTarget(verb string, args []string) (kind, name string, err error) {
+	if len(args) == 0 {
+		return "", "", fmt.Errorf("usage: ax %s <agent|task> <name>", verb)
+	}
+	if len(args) > 2 {
+		return "", "", fmt.Errorf("too many arguments (usage: ax %s <agent|task> <name>)", verb)
+	}
+	first := strings.ToLower(args[0])
 	if len(args) == 1 {
+		switch first {
+		case "agent", "agents":
+			return "", "", fmt.Errorf("missing agent name (usage: ax %s agent <name>)", verb)
+		case "task", "tasks":
+			return "", "", fmt.Errorf("missing task name (usage: ax %s task <name>)", verb)
+		case "workspace", "workspaces", "gateway", "gateways", "model", "models":
+			return "", "", fmt.Errorf("unsupported kind %q for ax %s (expected agent or task)", args[0], verb)
+		}
+		if strings.HasPrefix(args[0], "-") {
+			return "", "", fmt.Errorf("unknown flag %q", args[0])
+		}
 		return v1alpha1.KindTask, args[0], nil
 	}
-	if len(args) >= 2 {
-		switch strings.ToLower(args[0]) {
-		case "task", "tasks":
-			return v1alpha1.KindTask, args[1], nil
-		case "agent", "agents":
-			return v1alpha1.KindAgent, args[1], nil
-		default:
-			return v1alpha1.KindTask, args[0], nil
-		}
+	if strings.HasPrefix(args[1], "-") {
+		return "", "", fmt.Errorf("unknown flag %q", args[1])
 	}
-	return "", "", fmt.Errorf("usage: ax %s <agent|task> <name>", verb)
+	switch first {
+	case "task", "tasks":
+		return v1alpha1.KindTask, args[1], nil
+	case "agent", "agents":
+		return v1alpha1.KindAgent, args[1], nil
+	default:
+		return "", "", fmt.Errorf("unsupported kind %q for ax %s (expected agent or task)", args[0], verb)
+	}
 }
 
 func runSuspend(serverURL, atespace string, args []string) error {

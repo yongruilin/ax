@@ -81,7 +81,7 @@ spec:
         cpu: "2"
         memory: "4Gi"
   budget:
-    maxWallClock: "1800s"
+    maxWallClock: "1800s" # 30m (protojson duration uses seconds)
     maxConcurrentTasks: 2
     maxTasks: 10
   # Omit spec.orchestrator for external-orchestrator mode (Temporal, ADK, Go SDK).

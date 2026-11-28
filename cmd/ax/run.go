@@ -317,18 +317,18 @@ func runTaskRun(serverURL, atespace string, args []string) error {
 	fmt.Printf("task.ax.io/%s resumed\n", createdName)
 
 	if defaultDenyCeiling != "" {
-		fmt.Printf("Egress: none (default-deny). Pass --gateway=agent (or --gateway <name>) to grant access under ceiling %q.\n", defaultDenyCeiling)
+		fmt.Fprintf(os.Stderr, "Egress: none (default-deny). Pass --gateway=agent (or --gateway <name>) to grant access under ceiling %q.\n", defaultDenyCeiling)
 	}
 
 	treeCmd := "ax get tasks --tree"
 	if flags.agent != "" {
 		treeCmd = fmt.Sprintf("ax get tasks --agent %s --tree", flags.agent)
 	}
-	fmt.Println("Next:")
-	fmt.Printf("  ax describe task %s\n", createdName)
-	fmt.Printf("  %s\n", treeCmd)
-	fmt.Printf("  ax verify task %s -- <cmd...>\n", createdName)
-	fmt.Printf("  ax fork task %s <new-name> --gateway none --resume -- <cmd...>\n", createdName)
+	fmt.Fprintln(os.Stderr, "Next:")
+	fmt.Fprintf(os.Stderr, "  ax describe task %s\n", createdName)
+	fmt.Fprintf(os.Stderr, "  %s\n", treeCmd)
+	fmt.Fprintf(os.Stderr, "  ax verify task %s -- <cmd...>\n", createdName)
+	fmt.Fprintf(os.Stderr, "  ax fork task %s <new-name> --gateway none --resume -- <cmd...>\n", createdName)
 	return nil
 }
 
@@ -458,14 +458,14 @@ func runFork(serverURL, atespace string, args []string) error {
 		fmt.Printf("task.ax.io/%s resumed\n", forkedName)
 	}
 	if flags.clearGateway {
-		fmt.Println("Egress: none (zero-egress clean room)")
+		fmt.Fprintln(os.Stderr, "Egress: none (zero-egress clean room)")
 	}
-	fmt.Println("Next:")
+	fmt.Fprintln(os.Stderr, "Next:")
 	if !flags.resume {
-		fmt.Printf("  ax resume task %s\n", forkedName)
+		fmt.Fprintf(os.Stderr, "  ax resume task %s\n", forkedName)
 	}
-	fmt.Printf("  ax describe task %s\n", forkedName)
-	fmt.Printf("  ax get tasks --parent %s --tree\n", flags.source)
+	fmt.Fprintf(os.Stderr, "  ax describe task %s\n", forkedName)
+	fmt.Fprintf(os.Stderr, "  ax get tasks --parent %s --tree\n", flags.source)
 	return nil
 }
 
@@ -576,10 +576,10 @@ func runVerify(serverURL, atespace string, args []string) error {
 		return fmt.Errorf("resuming verifier task %q: %w", createdName, err)
 	}
 	fmt.Printf("task.ax.io/%s resumed\n", createdName)
-	fmt.Println("Egress: none (zero-egress clean room)")
-	fmt.Println("Next:")
-	fmt.Printf("  ax describe task %s\n", createdName)
-	fmt.Printf("  ax get tasks --parent %s --tree\n", flags.source)
-	fmt.Printf("  ax delete task %s\n", createdName)
+	fmt.Fprintln(os.Stderr, "Egress: none (zero-egress clean room)")
+	fmt.Fprintln(os.Stderr, "Next:")
+	fmt.Fprintf(os.Stderr, "  ax describe task %s\n", createdName)
+	fmt.Fprintf(os.Stderr, "  ax get tasks --parent %s --tree\n", flags.source)
+	fmt.Fprintf(os.Stderr, "  ax delete task %s\n", createdName)
 	return nil
 }

@@ -27,6 +27,72 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+const getUsage = `Usage:
+  ax get <agent|task|workspace|gateway|model> [name] [flags]
+
+List resources as a table or print a single resource manifest as YAML.
+Run 'ax get tasks --help' for task filtering (--agent, --parent, --session, -l) and --tree.
+
+Examples:
+  ax get agents
+  ax get agent code-review
+  ax get tasks --agent code-review --tree
+  ax get workspaces
+  ax get gateways
+  ax get models`
+
+const describeUsage = `Usage:
+  ax describe <agent|task|workspace|gateway|model> <name>
+
+Show detailed configuration, status, and conditions for a resource.
+
+Examples:
+  ax describe agent code-review
+  ax describe task worker-1
+  ax describe workspace service-repo
+  ax describe gateway platform-ai-gw
+  ax describe model default-model`
+
+const describeTaskUsage = `Usage:
+  ax describe task <name>
+
+Show detailed state, actor identity, agent/parent lineage, workspace, gateway,
+budget, and conditions for a Task.
+
+Examples:
+  ax describe task worker-1
+  ax describe -a team-a task worker-1`
+
+const describeAgentUsage = `Usage:
+  ax describe agent <name>
+
+Show detailed workspace, gateway ceiling, worker profile, orchestrator mode
+(external or sibling actor), budget usage, and conditions for an Agent.
+
+Examples:
+  ax describe agent code-review
+  ax describe -a team-a agent code-review`
+
+const suspendUsage = `Usage:
+  ax suspend <agent|task> <name>
+
+Suspend execution and checkpoint state. Suspending an Agent suspends its
+sibling orchestrator (if configured) and active member tasks.
+
+Examples:
+  ax suspend task worker-1
+  ax suspend agent code-review`
+
+const resumeUsage = `Usage:
+  ax resume <agent|task> <name>
+
+Resume execution of a suspended Agent or Task. Fails closed if the wall-clock
+budget has expired (BudgetExceeded) or the Agent concurrency limit is full.
+
+Examples:
+  ax resume task worker-1
+  ax resume agent code-review`
+
 const agentHelpUsage = `Usage:
   ax apply -f <agent.yaml>      Create an Agent envelope (immutable)
   ax get agents                 List Agents in the current atespace

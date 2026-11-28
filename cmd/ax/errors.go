@@ -57,7 +57,17 @@ func formatCLIError(err error) string {
 
 	switch st.Code() {
 	case codes.PermissionDenied:
-		return fmt.Sprintf("Policy denied%s: %s\nNext: inspect the Agent gateway ceiling with 'ax describe agent <name>', or pass --gateway=agent (or omit --gateway for zero egress).", ctxNote, desc)
+		lower := strings.ToLower(desc)
+		switch {
+		case strings.Contains(lower, "workspace"):
+			return fmt.Sprintf("Policy denied%s: %s\nNext: omit spec.workspace to inherit the Agent's workspace, or check the configured workspace with 'ax describe agent <name>'.", ctxNote, desc)
+		case strings.Contains(lower, "parent"):
+			return fmt.Sprintf("Policy denied%s: %s\nNext: check the parent task's Agent with 'ax describe task <parent>' and use the same Agent.", ctxNote, desc)
+		case strings.Contains(lower, "gateway") || strings.Contains(lower, "ceiling") || strings.Contains(lower, "egress"):
+			return fmt.Sprintf("Policy denied%s: %s\nNext: inspect the Agent gateway ceiling with 'ax describe agent <name>', or pass --gateway=agent (or omit --gateway for zero egress).", ctxNote, desc)
+		default:
+			return fmt.Sprintf("Policy denied%s: %s\nNext: inspect the governing Agent policy with 'ax describe agent <name>'.", ctxNote, desc)
+		}
 
 	case codes.ResourceExhausted:
 		return fmt.Sprintf("Limit reached%s: %s\nNext: inspect active/total tasks with 'ax describe agent <name>' or 'ax get tasks --agent <name> --tree', then suspend or delete finished tasks.", ctxNote, desc)

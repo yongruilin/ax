@@ -45,7 +45,7 @@ spec:
   agent: "code-review"      # optional; bind an Agent envelope in the same atespace
   parentTask: "setup-task"  # optional; lineage parent Task for tree view & cascade delete
   budget:
-    maxWallClock: "1800s"   # optional; hard wall-clock cap from first resume (protojson duration)
+    maxWallClock: "1800s"   # 30m; protojson duration uses seconds (CLI --budget accepts 30m)
 
   sessionId: "session-42"   # optional; defaults to metadata.uid on creation
   debug: true               # serve guest services inside the sandbox so `ax ssh` works; off by default
@@ -108,7 +108,7 @@ Substrate sizes sandboxes by limits alone, so `spec.profile.resources.requests` 
 - **`spec.goal.text`** is an optional natural-language description of the task's objective, delivered as part of the task metadata.
 - **`spec.agent`** binds an `Agent` envelope in the same atespace. Member tasks inherit `Agent.spec.workspace` when omitting `spec.workspace` (and cannot bind a different workspace), inherit `Agent.spec.workerProfile` when omitting `spec.profile` (whole-profile precedence: `Task.spec.profile > Agent.spec.workerProfile > Workspace.spec.profile`), and must keep `spec.gateway` within `Agent.spec.gateway` (default-deny when omitted).
 - **`spec.parentTask`** records an optional parent Task in the same atespace for hierarchy rendering (`ax get tasks --tree`), session inheritance, and bottom-up cascade deletion (`ax delete task <name> --cascade`).
-- **`spec.budget.maxWallClock`** sets a hard wall-clock execution cap (protobuf duration string, e.g. `"1800s"`). The server stamps `status.budgetDeadline` once on first resume and never resets it; once exceeded, `ConditionBudget` becomes `False` (`Reason=BudgetExceeded`) and subsequent resumes fail closed with `FailedPrecondition`.
+- **`spec.budget.maxWallClock`** sets a hard wall-clock execution cap. Because manifests decode through protojson, write YAML durations in seconds (for example `"1800s"` for 30 minutes); CLI flags such as `ax run --budget 30m` and `ax verify --timeout 5m` accept standard Go duration strings. The server stamps `status.budgetDeadline` once on first resume and never resets it; once exceeded, `ConditionBudget` becomes `False` (`Reason=BudgetExceeded`) and subsequent resumes fail closed with `FailedPrecondition`.
 - **`spec.sessionId`** associates related tasks or multi-turn runs with one correlation ID. When omitted, `CreateTask` defaults it to the server-assigned `metadata.uid`. AX does not store session state; see [Sessions](session.md).
 
 ### CLI shortcuts: `ax run`, `ax fork`, `ax verify`, and task filters
@@ -182,7 +182,7 @@ spec:
         cpu: "2"
         memory: "4Gi"
   budget:
-    maxWallClock: "1800s"         # wall-clock cap from first resume (protojson duration)
+    maxWallClock: "1800s"         # 30m; protojson duration uses seconds (CLI --budget accepts 30m)
     maxConcurrentTasks: 2         # max concurrently active member tasks
     maxTasks: 10                  # monotonic lifetime member task cap
   # Omit spec.orchestrator for external-orchestrator mode (Temporal, ADK, Go SDK).
