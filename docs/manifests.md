@@ -1,6 +1,6 @@
 # Writing manifests
 
-All four kinds can live in one multi-document YAML file. The examples below show every kind; [`examples/simple.yaml`](../examples/simple.yaml) is the smallest working Task.
+All five kinds (`Agent`, `Task`, `Workspace`, `Gateway`, `Model`) can live in one multi-document YAML file. The examples below show every kind; [`examples/simple.yaml`](../examples/simple.yaml) is the smallest working Task and [`examples/agent-platform.yaml`](../examples/agent-platform.yaml) shows a platform `Gateway` + `Workspace` + `Agent` setup.
 
 `metadata.name` and `metadata.atespace` become Substrate resource names, so they must be lowercase RFC 1123 labels: at most 63 lowercase alphanumeric characters or `-`, starting and ending with an alphanumeric character. `ax apply` rejects anything else up front rather than letting Agent Substrate refuse it.
 
@@ -41,6 +41,11 @@ spec:
 
   goal:
     text: "Fix the failing unit tests."
+
+  agent: "code-review"      # optional; bind an Agent envelope in the same atespace
+  parentTask: "setup-task"  # optional; lineage parent Task for tree view & cascade delete
+  budget:
+    maxWallClock: "1800s"   # optional; hard wall-clock cap from first resume (protojson duration)
 
   sessionId: "session-42"   # optional; defaults to metadata.uid on creation
   debug: true               # serve guest services inside the sandbox so `ax ssh` works; off by default
@@ -98,10 +103,46 @@ If Agent Substrate refuses one of the rules, `ax apply` fails and the task is no
 
 Substrate sizes sandboxes by limits alone, so `spec.profile.resources.requests` is not supported and `ax apply` rejects a manifest that sets it.
 
-### Goal and session ID
+### Goal, lineage, budget, and session ID
 
 - **`spec.goal.text`** is an optional natural-language description of the task's objective, delivered as part of the task metadata.
+- **`spec.agent`** binds an `Agent` envelope in the same atespace. Member tasks inherit `Agent.spec.workspace` when omitting `spec.workspace` (and cannot bind a different workspace), inherit `Agent.spec.workerProfile` when omitting `spec.profile` (whole-profile precedence: `Task.spec.profile > Agent.spec.workerProfile > Workspace.spec.profile`), and must keep `spec.gateway` within `Agent.spec.gateway` (default-deny when omitted).
+- **`spec.parentTask`** records an optional parent Task in the same atespace for hierarchy rendering (`ax get tasks --tree`), session inheritance, and bottom-up cascade deletion (`ax delete task <name> --cascade`).
+- **`spec.budget.maxWallClock`** sets a hard wall-clock execution cap (protobuf duration string, e.g. `"1800s"`). The server stamps `status.budgetDeadline` once on first resume and never resets it; once exceeded, `ConditionBudget` becomes `False` (`Reason=BudgetExceeded`) and subsequent resumes fail closed with `FailedPrecondition`.
 - **`spec.sessionId`** associates related tasks or multi-turn runs with one correlation ID. When omitted, `CreateTask` defaults it to the server-assigned `metadata.uid`. AX does not store session state; see [Sessions](session.md).
+
+### CLI shortcuts: `ax run`, `ax fork`, `ax verify`, and task filters
+
+- **One-step launch (`ax run`)**: creates and resumes a Task in one command (auto-generating `run-<8hex>` if `[name]` is omitted). Egress stays default-deny when `--gateway` is omitted; pass `--gateway=agent` with `--agent <name>` to resolve and bind the Agent's ceiling gateway client-side, and `--dry-run` to inspect the generated `ax.io/v1alpha1` YAML without mutating the cluster:
+
+  ```bash
+  ax run --agent code-review --gateway=agent --budget 20m --goal "Fix tests" -- python worker.py
+  ax run --agent code-review --gateway=agent --dry-run -- pytest
+  ```
+
+- **Snapshot & fork (`ax fork task`)**: snapshots an existing task and creates a suspended child task from it (`ForkTask`), setting `spec.parentTask` and optionally narrowing or clearing egress (`--gateway none` sets `clearGateway: true`):
+
+  ```bash
+  # Post-setup fan-out without leaking setup credentials
+  ax fork task setup-task worker-1 --gateway worker-gw --resume -- python worker.py
+  # Zero-egress fork
+  ax fork task worker-1 worker-1-check --gateway none --budget 5m --resume -- go test ./...
+  ```
+
+- **Clean-room verification (`ax verify task`)**: thin client helper composing zero-egress `ForkTask` (`clearGateway: true`, label `ax.io/role=verifier`, optional `--timeout`) + `ResumeTask`:
+
+  ```bash
+  ax verify task worker-1 --timeout 5m -- go test ./...
+  ```
+
+- **Server-side filters, tree view, and bulk cleanup**:
+
+  ```bash
+  ax get tasks --agent code-review --tree
+  ax get tasks --session sess-42 -l ax.io/role=verifier
+  ax delete task setup-task --cascade
+  ax delete tasks --session sess-42
+  ```
 
 ### Runner configuration
 
@@ -116,6 +157,68 @@ Inside the task, the command can read its config through the metadata server:
 ```bash
 curl -s "$AX_METADATA_URL/metadata/v1alpha1/ax/task" | yq .spec.config
 ```
+
+## Agent
+
+An `Agent` is an **immutable** (`CreateAgent`) platform-managed envelope that governs a shared `Workspace`, a `Gateway` policy ceiling, a default worker `Profile`, hard `BudgetSpec` guardrails, and an optional sibling orchestrator Substrate Actor. See [`examples/agent-platform.yaml`](../examples/agent-platform.yaml) and [`examples/sdk-orchestrator/main.go`](../examples/sdk-orchestrator/main.go).
+
+```yaml
+apiVersion: ax.io/v1alpha1
+kind: Agent
+metadata:
+  name: code-review
+  atespace: default
+  labels:
+    team: platform
+spec:
+  workspace:
+    name: service-repo
+  gateway:
+    name: platform-ai-gw          # egress ceiling for member tasks (tasks default to zero egress)
+  workerProfile:
+    image: "ghcr.io/google/ax/ax-runner@sha256:..."
+    resources:
+      limits:
+        cpu: "2"
+        memory: "4Gi"
+  budget:
+    maxWallClock: "1800s"         # wall-clock cap from first resume (protojson duration)
+    maxConcurrentTasks: 2         # max concurrently active member tasks
+    maxTasks: 10                  # monotonic lifetime member task cap
+  # Omit spec.orchestrator for external-orchestrator mode (Temporal, ADK, Go SDK).
+  # Set spec.orchestrator to provision a sibling orchestrator Actor outside worker sandboxes:
+  # orchestrator:
+  #   profile:
+  #     image: "ghcr.io/google/ax/ax-runner@sha256:..."
+  #   gateway:
+  #     name: platform-ai-gw
+  #   commands: ["python", "orchestrator.py"]
+  #   env:
+  #     - name: LOG_LEVEL
+  #       value: "info"
+  #   goal:
+  #     text: "Coordinate review workers."
+  #   config:
+  #     mode: "parallel"
+```
+
+### Agent fields and lifecycle
+
+- **`spec.workspace`**: optional shared `Workspace` inherited by member tasks that omit `spec.workspace`. Member tasks cannot bind a different workspace.
+- **`spec.gateway`**: optional `Gateway` policy ceiling. Member tasks omitting `spec.gateway` run with zero egress; any member task specifying `spec.gateway` must be a monotonic subset of the ceiling (wider rules fail with `PermissionDenied`). If `spec.gateway` is omitted on the Agent, member tasks cannot bind any gateway.
+- **`spec.workerProfile`**: optional default compute profile for member tasks. Precedence is whole-profile, never field-merged: `Task.spec.profile > Agent.spec.workerProfile > Workspace.spec.profile`.
+- **`spec.budget`**: hard platform guardrails (`maxWallClock`, `maxConcurrentTasks`, `maxTasks`). `status.totalTasks` increments monotonically; `status.activeTasks` is computed live on read. Exceeding concurrency or task limits fails with `ResourceExhausted`; exceeding `maxWallClock` sets `ConditionBudget=False (Reason=BudgetExceeded)` and fails subsequent `CreateTask`/`ResumeTask`/`ResumeAgent` calls with `FailedPrecondition`.
+- **`spec.orchestrator`**: optional sibling Substrate Actor (`ax-agent-<uid-prefix>`) provisioned suspended on `CreateAgent`. Omit it to drive the Agent externally over gRPC with `github.com/google/ax/client`.
+- **Lifecycle commands**:
+
+  ```bash
+  ax apply -f examples/agent-platform.yaml
+  ax get agents
+  ax describe agent code-review
+  ax suspend agent code-review
+  ax resume agent code-review
+  ax delete agent code-review   # cascades member tasks and sibling orchestrator
+  ```
 
 ## Workspace
 

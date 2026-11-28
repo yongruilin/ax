@@ -28,4 +28,6 @@ The session ID travels with the task wherever the task goes:
 | Where | What you see |
 |---|---|
 | `ax describe task <name>` | A `Session ID:` line |
+| `ax get tasks --session <id>` / `ax delete tasks --session <id>` | Server-side filter and bulk cleanup for every task in the session |
+| Task command environment | `AX_SESSION_ID` exported directly to the task process |
 | The task pushed to the runner, `AX_TASK_YAML`, and `$AX_METADATA_URL/metadata/v1alpha1/ax/task` | `spec.sessionId` in the task YAML |
