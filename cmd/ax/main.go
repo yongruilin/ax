@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -110,6 +111,17 @@ func main() {
 			os.Exit(1)
 		}
 		return
+	case "get":
+		// Answer help and usage errors before resolving the server, which may
+		// start a port-forward to the cluster.
+		if ga, err := parseGetArgs(cleanArgs); ga.help || err != nil {
+			fmt.Println(getUsage)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		}
 	case "ssh":
 		// Answer help and usage errors before resolving the server, which may
 		// start a port-forward to the cluster.
@@ -259,7 +271,7 @@ Usage:
 
 Available Commands:
   apply -f <file>         Apply resources (tasks, workspaces, gateways, models, agents) from a file or stdin
-  get tasks               List tasks
+  get tasks               List tasks (use --session <id> to filter by session ID)
   get task <name>         Get a specific task
   get workspaces          List workspaces
   get workspace <name>    Get a specific workspace
@@ -310,6 +322,12 @@ func getAXClient(serverURL string) (v1alpha1.AXClient, *grpc.ClientConn, error) 
 	return client.Dial(context.Background(), client.Options{ServerURL: serverURL}, activeTrace.dialOptions()...)
 }
 
+// applyDocTimeout bounds the metadata/lookup RPCs of each document applied by
+// runApply. Giving each document its own timeout prevents a slow Workspace
+// pre-warm (which uses lifecycleRPCTimeout) from expiring the context of later
+// documents in the same file.
+var applyDocTimeout = 30 * time.Second
+
 // A nil atespace leaves manifest atespaces unchanged and lets the server default missing ones.
 func runApply(serverURL string, atespace *string, args []string) error {
 	data, ok, err := manifestFromArgs(args)
@@ -325,9 +343,6 @@ func runApply(serverURL string, atespace *string, args []string) error {
 		return err
 	}
 	defer conn.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 
 	// Manifests are parsed here and submitted one resource at a time through the
 	// typed RPCs; the server never sees raw YAML.
@@ -351,7 +366,11 @@ func runApply(serverURL string, atespace *string, args []string) error {
 			}
 		}
 
-		kind, name, outcome, err := applyDocument(ctx, client, &doc, atespace)
+		kind, name, outcome, err := func() (string, string, string, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), applyDocTimeout)
+			defer cancel()
+			return applyDocument(ctx, client, &doc, atespace)
+		}()
 		if err != nil {
 			return fmt.Errorf("applying document %d: %w", docIndex, err)
 		}
@@ -522,12 +541,108 @@ func listAll[T any](list func(pageToken string) (page []T, nextPageToken string,
 	}
 }
 
-func runGet(serverURL, atespace string, args []string) error {
-	if len(args) == 0 {
-		return fmt.Errorf("specify resource to get (e.g. 'ax get tasks' or 'ax get task <name>')")
-	}
+const getUsage = `Usage:
+  ax get <resource> [name] [flags]
 
-	resource := strings.ToLower(args[0])
+List resources or print one resource as YAML.
+
+Resources:
+  tasks, task
+  workspaces, workspace
+  gateways, gateway
+  models, model
+  agents, agent
+
+Flags:
+  --session string        Filter tasks by spec.session_id (with 'ax get tasks')
+
+Examples:
+  ax get tasks
+  ax get tasks --session <interaction-id>
+  ax get task my-task
+  ax get agents`
+
+type getArgs struct {
+	resource  string
+	name      string
+	sessionID string
+	help      bool
+}
+
+// parseGetArgs parses the arguments of `ax get`: the resource kind, an optional
+// resource name, and flags such as --session, in any order.
+func parseGetArgs(args []string) (getArgs, error) {
+	fs := flag.NewFlagSet("ax get", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	var out getArgs
+	fs.StringVar(&out.sessionID, "session", "", "filter tasks by session ID")
+	fs.BoolVar(&out.help, "h", false, "help")
+	fs.BoolVar(&out.help, "help", false, "help")
+
+	var positional []string
+	for rest := args; len(rest) > 0; {
+		if rest[0] == "--" {
+			positional = append(positional, rest[1:]...)
+			break
+		}
+		if err := fs.Parse(rest); err != nil {
+			return getArgs{}, err
+		}
+		if fs.NArg() == 0 {
+			break
+		}
+		positional = append(positional, fs.Arg(0))
+		rest = fs.Args()[1:]
+	}
+	if out.help {
+		return out, nil
+	}
+	if len(positional) == 0 {
+		return getArgs{}, errors.New("specify resource to get (e.g. 'ax get tasks' or 'ax get task <name>')")
+	}
+	if len(positional) > 2 {
+		return getArgs{}, fmt.Errorf("too many arguments: %s", strings.Join(positional[2:], " "))
+	}
+	out.resource = strings.ToLower(positional[0])
+	if len(positional) == 2 {
+		out.name = positional[1]
+	}
+	switch out.resource {
+	case "tasks", "task", "workspaces", "workspace", "gateways", "gateway", "models", "model", "agents", "agent":
+	default:
+		return getArgs{}, fmt.Errorf("unknown resource %q", out.resource)
+	}
+	sessionSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "session" {
+			sessionSet = true
+		}
+	})
+	if sessionSet {
+		if out.resource != "tasks" && out.resource != "task" {
+			return getArgs{}, errors.New("--session is only supported for tasks")
+		}
+		if out.name != "" {
+			return getArgs{}, errors.New("--session cannot be used with a specific task name")
+		}
+		if out.sessionID == "" {
+			return getArgs{}, errors.New("--session requires a non-empty value")
+		}
+	}
+	return out, nil
+}
+
+func runGet(serverURL, atespace string, args []string) error {
+	ga, err := parseGetArgs(args)
+	if err != nil {
+		return err
+	}
+	if ga.help {
+		fmt.Println(getUsage)
+		return nil
+	}
+	resource := ga.resource
 
 	client, conn, err := getAXClient(serverURL)
 	if err != nil {
@@ -538,9 +653,13 @@ func runGet(serverURL, atespace string, args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	if (resource == "tasks" || resource == "task") && len(args) == 1 {
+	if (resource == "tasks" || resource == "task") && ga.name == "" {
 		tasks, err := listAll(func(pageToken string) ([]*v1alpha1.Task, string, error) {
-			resp, err := client.ListTasks(ctx, &v1alpha1.ListTasksRequest{Atespace: atespace, PageToken: pageToken})
+			resp, err := client.ListTasks(ctx, &v1alpha1.ListTasksRequest{
+				Atespace:  atespace,
+				PageToken: pageToken,
+				SessionId: ga.sessionID,
+			})
 			return resp.GetTasks(), resp.GetNextPageToken(), err
 		})
 		if err != nil {
@@ -555,8 +674,8 @@ func runGet(serverURL, atespace string, args []string) error {
 		return w.Flush()
 	}
 
-	if (resource == "task" || resource == "tasks") && len(args) >= 2 {
-		name := args[1]
+	if (resource == "task" || resource == "tasks") && ga.name != "" {
+		name := ga.name
 		task, err := client.GetTask(ctx, &v1alpha1.GetTaskRequest{Atespace: atespace, Name: name})
 		if err != nil {
 			return fmt.Errorf("getting task %q: %w", name, err)
@@ -565,7 +684,7 @@ func runGet(serverURL, atespace string, args []string) error {
 		return yaml.NewEncoder(os.Stdout).Encode(task)
 	}
 
-	if (resource == "workspaces" || resource == "workspace") && len(args) == 1 {
+	if (resource == "workspaces" || resource == "workspace") && ga.name == "" {
 		workspaces, err := listAll(func(pageToken string) ([]*v1alpha1.Workspace, string, error) {
 			resp, err := client.ListWorkspaces(ctx, &v1alpha1.ListWorkspacesRequest{Atespace: atespace, PageToken: pageToken})
 			return resp.GetWorkspaces(), resp.GetNextPageToken(), err
@@ -582,8 +701,8 @@ func runGet(serverURL, atespace string, args []string) error {
 		return w.Flush()
 	}
 
-	if (resource == "workspace" || resource == "workspaces") && len(args) >= 2 {
-		name := args[1]
+	if (resource == "workspace" || resource == "workspaces") && ga.name != "" {
+		name := ga.name
 		ws, err := client.GetWorkspace(ctx, &v1alpha1.GetWorkspaceRequest{Atespace: atespace, Name: name})
 		if err != nil {
 			return fmt.Errorf("getting workspace %q: %w", name, err)
@@ -592,7 +711,7 @@ func runGet(serverURL, atespace string, args []string) error {
 		return yaml.NewEncoder(os.Stdout).Encode(ws)
 	}
 
-	if (resource == "gateways" || resource == "gateway") && len(args) == 1 {
+	if (resource == "gateways" || resource == "gateway") && ga.name == "" {
 		gateways, err := listAll(func(pageToken string) ([]*v1alpha1.Gateway, string, error) {
 			resp, err := client.ListGateways(ctx, &v1alpha1.ListGatewaysRequest{Atespace: atespace, PageToken: pageToken})
 			return resp.GetGateways(), resp.GetNextPageToken(), err
@@ -623,8 +742,8 @@ func runGet(serverURL, atespace string, args []string) error {
 		return w.Flush()
 	}
 
-	if (resource == "gateway" || resource == "gateways") && len(args) >= 2 {
-		name := args[1]
+	if (resource == "gateway" || resource == "gateways") && ga.name != "" {
+		name := ga.name
 		gw, err := client.GetGateway(ctx, &v1alpha1.GetGatewayRequest{Atespace: atespace, Name: name})
 		if err != nil {
 			return fmt.Errorf("getting gateway %q: %w", name, err)
@@ -633,7 +752,7 @@ func runGet(serverURL, atespace string, args []string) error {
 		return yaml.NewEncoder(os.Stdout).Encode(gw)
 	}
 
-	if (resource == "models" || resource == "model") && len(args) == 1 {
+	if (resource == "models" || resource == "model") && ga.name == "" {
 		models, err := listAll(func(pageToken string) ([]*v1alpha1.Model, string, error) {
 			resp, err := client.ListModels(ctx, &v1alpha1.ListModelsRequest{Atespace: atespace, PageToken: pageToken})
 			return resp.GetModels(), resp.GetNextPageToken(), err
@@ -667,8 +786,8 @@ func runGet(serverURL, atespace string, args []string) error {
 		return w.Flush()
 	}
 
-	if (resource == "model" || resource == "models") && len(args) >= 2 {
-		name := args[1]
+	if (resource == "model" || resource == "models") && ga.name != "" {
+		name := ga.name
 		m, err := client.GetModel(ctx, &v1alpha1.GetModelRequest{Atespace: atespace, Name: name})
 		if err != nil {
 			return fmt.Errorf("getting model %q: %w", name, err)
@@ -677,7 +796,7 @@ func runGet(serverURL, atespace string, args []string) error {
 		return yaml.NewEncoder(os.Stdout).Encode(m)
 	}
 
-	if (resource == "agents" || resource == "agent") && len(args) == 1 {
+	if (resource == "agents" || resource == "agent") && ga.name == "" {
 		agents, err := listAll(func(pageToken string) ([]*v1alpha1.Agent, string, error) {
 			resp, err := client.ListAgents(ctx, &v1alpha1.ListAgentsRequest{Atespace: atespace, PageToken: pageToken})
 			return resp.GetAgents(), resp.GetNextPageToken(), err
@@ -694,8 +813,8 @@ func runGet(serverURL, atespace string, args []string) error {
 		return w.Flush()
 	}
 
-	if (resource == "agent" || resource == "agents") && len(args) >= 2 {
-		name := args[1]
+	if (resource == "agent" || resource == "agents") && ga.name != "" {
+		name := ga.name
 		a, err := client.GetAgent(ctx, &v1alpha1.GetAgentRequest{Atespace: atespace, Name: name})
 		if err != nil {
 			return fmt.Errorf("getting agent %q: %w", name, err)

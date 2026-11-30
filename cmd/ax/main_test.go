@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 	"github.com/google/ax/internal/store/memory"
 	"github.com/google/ax/internal/substrate/substratetest"
 	"github.com/google/ax/pkg/apis/v1alpha1"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"gopkg.in/yaml.v3"
@@ -672,5 +674,267 @@ func TestRunDescribeShowsLiveActorUID(t *testing.T) {
 				t.Errorf("describe output has no Actor UID %q:\n%s", want, data)
 			}
 		})
+	}
+}
+
+func TestParseGetArgs(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		want    getArgs
+		wantErr string
+	}{
+		{name: "tasks list", args: []string{"tasks"}, want: getArgs{resource: "tasks"}},
+		{name: "task singular list", args: []string{"task"}, want: getArgs{resource: "task"}},
+		{name: "task get by name", args: []string{"task", "t1"}, want: getArgs{resource: "task", name: "t1"}},
+		{name: "tasks session space", args: []string{"tasks", "--session", "ix-123"}, want: getArgs{resource: "tasks", sessionID: "ix-123"}},
+		{name: "tasks session equals", args: []string{"tasks", "--session=ix-123"}, want: getArgs{resource: "tasks", sessionID: "ix-123"}},
+		{name: "session before resource", args: []string{"--session", "ix-123", "tasks"}, want: getArgs{resource: "tasks", sessionID: "ix-123"}},
+		{name: "singular task with session", args: []string{"task", "--session=ix-123"}, want: getArgs{resource: "task", sessionID: "ix-123"}},
+		{name: "help alone", args: []string{"-h"}, want: getArgs{help: true}},
+		{name: "tasks short help", args: []string{"tasks", "-h"}, want: getArgs{help: true}},
+		{name: "tasks long help", args: []string{"tasks", "--help"}, want: getArgs{help: true}},
+		{name: "missing resource", args: nil, wantErr: "specify resource to get"},
+		{name: "unknown resource", args: []string{"widgets"}, wantErr: `unknown resource "widgets"`},
+		{name: "unknown flag", args: []string{"tasks", "--bogus"}, wantErr: "flag provided but not defined"},
+		{name: "session missing value", args: []string{"tasks", "--session"}, wantErr: "flag needs an argument"},
+		{name: "session empty value", args: []string{"tasks", "--session="}, wantErr: "--session requires a non-empty value"},
+		{name: "session on workspaces", args: []string{"workspaces", "--session", "ix-1"}, wantErr: "--session is only supported for tasks"},
+		{name: "session with specific task", args: []string{"task", "t1", "--session", "ix-1"}, wantErr: "--session cannot be used with a specific task name"},
+		{name: "too many positional args", args: []string{"task", "t1", "t2"}, wantErr: "too many arguments"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseGetArgs(tt.args)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("parseGetArgs(%q) error = %v, want containing %q", tt.args, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseGetArgs(%q) unexpected error: %v", tt.args, err)
+			}
+			if got != tt.want {
+				t.Errorf("parseGetArgs(%q) = %+v, want %+v", tt.args, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestGetTasksHelpOffline(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "ax")
+	if output, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
+		t.Fatalf("building CLI: %v\n%s", err, output)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, binary, "get", "tasks", "-h")
+	// Clear server and kubeconfig so any attempt to contact a cluster fails.
+	cmd.Env = append(os.Environ(),
+		"AX_SERVER=",
+		"KUBECONTEXT=",
+		"KUBECONFIG="+filepath.Join(t.TempDir(), "nonexistent-kubeconfig"),
+	)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("ax get tasks -h failed: %v\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "--session") {
+		t.Errorf("ax get tasks -h output missing --session:\n%s", output)
+	}
+}
+
+func TestRunGetTasksBySession(t *testing.T) {
+	const atespace = "default"
+	s := memory.NewStore()
+	seed := func(name, sessionID string) {
+		t.Helper()
+		if err := s.SaveTask(context.Background(), &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Name: name, Atespace: atespace},
+			Spec:     &v1alpha1.TaskSpec{SessionId: sessionID},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("t-alpha-1", "sess-alpha")
+	seed("t-alpha-2", "sess-alpha")
+	seed("t-beta-1", "sess-beta")
+	for i := range 51 {
+		seed(fmt.Sprintf("t-paged-%02d", i), "sess-paged")
+	}
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.NewServer(s, newTestTaskManager(substratetest.NewServer(t))).GRPCServer()
+	t.Cleanup(srv.Stop)
+	go func() { _ = srv.Serve(listener) }()
+
+	runAndCapture := func(t *testing.T, args []string) []string {
+		t.Helper()
+		output, err := os.CreateTemp(t.TempDir(), "stdout")
+		if err != nil {
+			t.Fatal(err)
+		}
+		stdout := os.Stdout
+		os.Stdout = output
+		t.Cleanup(func() {
+			os.Stdout = stdout
+			_ = output.Close()
+		})
+		if err := runGet(listener.Addr().String(), atespace, args); err != nil {
+			t.Fatalf("runGet(%q) failed: %v", args, err)
+		}
+		data, err := os.ReadFile(output.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows := strings.Split(strings.TrimSpace(string(data)), "\n")
+		var names []string
+		for _, row := range rows[1:] {
+			names = append(names, strings.Fields(row)[0])
+		}
+		return names
+	}
+
+	t.Run("space flag", func(t *testing.T) {
+		got := runAndCapture(t, []string{"tasks", "--session", "sess-alpha"})
+		if len(got) != 2 {
+			t.Fatalf("got tasks %v, want 2 tasks for sess-alpha", got)
+		}
+		seen := map[string]bool{got[0]: true, got[1]: true}
+		if !seen["t-alpha-1"] || !seen["t-alpha-2"] {
+			t.Errorf("got tasks %v, want t-alpha-1 and t-alpha-2", got)
+		}
+	})
+
+	t.Run("equals flag", func(t *testing.T) {
+		got := runAndCapture(t, []string{"tasks", "--session=sess-beta"})
+		if !reflect.DeepEqual(got, []string{"t-beta-1"}) {
+			t.Errorf("got tasks %v, want [t-beta-1]", got)
+		}
+	})
+
+	t.Run("no match", func(t *testing.T) {
+		got := runAndCapture(t, []string{"tasks", "--session=sess-none"})
+		if len(got) != 0 {
+			t.Errorf("got tasks %v, want none", got)
+		}
+	})
+
+	t.Run("paginated session", func(t *testing.T) {
+		got := runAndCapture(t, []string{"tasks", "--session=sess-paged"})
+		if len(got) != 51 {
+			t.Fatalf("got %d tasks for sess-paged, want 51", len(got))
+		}
+	})
+}
+
+type slowWorkspaceAXServer struct {
+	v1alpha1.UnimplementedAXServer
+	workspaceDelay time.Duration
+	agentCreated   atomic.Bool
+}
+
+func (s *slowWorkspaceAXServer) GetWorkspace(ctx context.Context, _ *v1alpha1.GetWorkspaceRequest) (*v1alpha1.Workspace, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, status.Error(codes.NotFound, "not found")
+}
+
+func (s *slowWorkspaceAXServer) CreateWorkspace(ctx context.Context, req *v1alpha1.CreateWorkspaceRequest) (*v1alpha1.Workspace, error) {
+	select {
+	case <-time.After(s.workspaceDelay):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return req.GetWorkspace(), nil
+}
+
+func (s *slowWorkspaceAXServer) GetAgent(ctx context.Context, _ *v1alpha1.GetAgentRequest) (*v1alpha1.Agent, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, status.Error(codes.NotFound, "not found")
+}
+
+func (s *slowWorkspaceAXServer) CreateAgent(ctx context.Context, req *v1alpha1.CreateAgentRequest) (*v1alpha1.Agent, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.agentCreated.Store(true)
+	return req.GetAgent(), nil
+}
+
+// TestRunApplyPerDocumentTimeout verifies that a slow Workspace pre-warm in
+// document 1 (which exceeds applyDocTimeout) does not expire the context used
+// to apply document 2 (Agent).
+func TestRunApplyPerDocumentTimeout(t *testing.T) {
+	prevTimeout := applyDocTimeout
+	applyDocTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { applyDocTimeout = prevTimeout })
+
+	fake := &slowWorkspaceAXServer{workspaceDelay: 180 * time.Millisecond}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcServer := grpc.NewServer()
+	v1alpha1.RegisterAXServer(grpcServer, fake)
+	t.Cleanup(grpcServer.Stop)
+	go func() { _ = grpcServer.Serve(listener) }()
+
+	manifest := `apiVersion: ax.io/v1alpha1
+kind: Workspace
+metadata:
+  name: calc-repo
+  atespace: default
+spec: {}
+---
+apiVersion: ax.io/v1alpha1
+kind: Agent
+metadata:
+  name: bug-fixer
+  atespace: default
+spec:
+  workspace:
+    name: calc-repo
+  model:
+    provider: google
+    model: gemini-3.8-flash
+`
+	path := filepath.Join(t.TempDir(), "agent.yaml")
+	if err := os.WriteFile(path, []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	output, err := os.CreateTemp(t.TempDir(), "stdout")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout := os.Stdout
+	os.Stdout = output
+	t.Cleanup(func() {
+		os.Stdout = stdout
+		_ = output.Close()
+	})
+
+	if err := runApply(listener.Addr().String(), nil, []string{"-f", path}); err != nil {
+		t.Fatalf("runApply() failed after slow workspace pre-warm: %v", err)
+	}
+	if !fake.agentCreated.Load() {
+		t.Fatal("expected CreateAgent to be called for document 2")
+	}
+	data, err := os.ReadFile(output.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "workspace.ax.io/calc-repo created\nagent.ax.io/bug-fixer created\n"
+	if string(data) != want {
+		t.Errorf("runApply() output = %q, want %q", string(data), want)
 	}
 }

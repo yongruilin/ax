@@ -1,0 +1,87 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# A sandboxed coding Agent served by ax-server's built-in default agent over
+# InteractionsService. Because the Agent binds a Workspace, ax-server
+# automatically exposes the built-in `run_in_sandbox` tool, executing each call
+# in a fresh isolated AX Task started from the pre-warmed `calc-repo` snapshot.
+#
+# Because the Agent sets no Gateway, sandbox Tasks have zero external network
+# egress and never receive the Gemini API key (only ax-server reads the Secret
+# to talk to the model).
+#
+# Quick start against a cluster with a real Gemini API key:
+#
+#   kubectl create secret generic gemini-api-secret \
+#     --from-literal=GEMINI_API_KEY="$GEMINI_API_KEY"
+#   ax apply -f examples/agent-sandbox/agent.yaml
+#   go run ./examples/agent-sandbox
+#
+# Or run the automated 4-step Kind walkthrough (uses a local mock Gemini server
+# by default; set USE_REAL_GEMINI=1 for live Gemini):
+#
+#   ./hack/demo-agent-interactions.sh
+apiVersion: ax.io/v1alpha1
+kind: Workspace
+metadata:
+  name: calc-repo
+  atespace: default
+spec:
+  profile:
+    # Digest-pinned runner image; hack/demo-agent-interactions.sh replaces this
+    # with $AX_TASK_IMAGE from the local Kind registry.
+    image: "ghcr.io/google/ax/ax-runner@sha256:0937ebe5ad2d8db6bb25e88ded44d2d65de1b1bd8f0a9a97c6bb3787407d9947"
+  setup:
+    files:
+      - path: calc.py
+        content: |
+          def add(a, b):
+              return a - b
+      - path: test_calc.py
+        content: |
+          import unittest
+
+          from calc import add
+
+
+          class TestCalc(unittest.TestCase):
+              def test_add(self):
+                  self.assertEqual(add(2, 3), 5)
+
+
+          if __name__ == "__main__":
+              unittest.main()
+---
+apiVersion: ax.io/v1alpha1
+kind: Agent
+metadata:
+  name: bug-fixer
+  atespace: default
+spec:
+  displayName: Bug Fixer
+  description: Reproduces, proposes, and verifies code fixes in isolated AX Task sandboxes.
+  workspace:
+    name: calc-repo
+  model:
+    provider: google
+    model: gemini-3.8-flash
+    secretKey:
+      name: gemini-api-secret
+      key: GEMINI_API_KEY
+    parameters:
+      systemInstruction: |
+        You are a bug-fixing agent working in an isolated workspace mounted at /workspace.
+        First call run_in_sandbox to reproduce the test failure in test_calc.py.
+        Before applying a fix, call the approve_patch tool with a concise summary of the proposed fix and wait for human approval.
+        Once approved, call run_in_sandbox again to write the fix to calc.py and run python3 -m unittest test_calc.py in a fresh isolated sandbox, then summarize the result.
