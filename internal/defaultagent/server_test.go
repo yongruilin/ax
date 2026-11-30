@@ -17,13 +17,18 @@ package defaultagent
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/ax/internal/store/memory"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -418,5 +423,443 @@ func TestRequestErrors(t *testing.T) {
 				t.Errorf("code = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+type fakeSandbox struct {
+	mu   sync.Mutex
+	reqs []SandboxRequest
+	fn   func(ctx context.Context, req SandboxRequest) (SandboxResult, error)
+}
+
+func (f *fakeSandbox) RunInSandbox(ctx context.Context, req SandboxRequest) (SandboxResult, error) {
+	f.mu.Lock()
+	f.reqs = append(f.reqs, req)
+	f.mu.Unlock()
+	return f.fn(ctx, req)
+}
+
+func (f *fakeSandbox) calls() []SandboxRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]SandboxRequest, len(f.reqs))
+	copy(out, f.reqs)
+	return out
+}
+
+func TestInteractions_PersistenceAndChainingAcrossRestart(t *testing.T) {
+	st := memory.NewStore()
+	agents := staticResolver{"default/bot": {
+		Model:  "gemini-test",
+		APIKey: "key-1",
+	}}
+	ctx := context.Background()
+
+	// Server 1: Turn 1 pauses on a client tool call (requires_action).
+	g1 := &fakeGemini{t: t, respond: reply(http.StatusOK, `{
+	  "id": "u1",
+	  "status": "requires_action",
+	  "steps": [{"type": "function_call", "id": "call-approve", "name": "approve_patch", "arguments": {"diff": "+return a + b"}}]
+	}`)}
+	s1 := NewServer(agents, WithBaseURL("https://gemini.test"), WithHTTPClient(&http.Client{Transport: g1}), WithStore(st))
+
+	ix1, err := s1.CreateInteraction(ctx, &v1alpha1.CreateInteractionRequest{
+		Agent:  "bot",
+		Inputs: []*v1alpha1.Step{userText("Fix calc.py")},
+	})
+	if err != nil {
+		t.Fatalf("Turn 1: %v", err)
+	}
+	if ix1.GetStatus() != v1alpha1.InteractionStatus_INTERACTION_STATUS_REQUIRES_ACTION {
+		t.Fatalf("Turn 1 status = %v, want REQUIRES_ACTION", ix1.GetStatus())
+	}
+
+	// Simulate ax-server restart: brand-new Server backed by the same Store.
+	g2 := &fakeGemini{t: t, respond: reply(http.StatusOK, `{
+	  "id": "u2",
+	  "status": "completed",
+	  "steps": [{"type": "model_output", "content": [{"type": "text", "text": "All fixed."}]}]
+	}`)}
+	s2 := NewServer(agents, WithBaseURL("https://gemini.test"), WithHTTPClient(&http.Client{Transport: g2}), WithStore(st))
+
+	got1, err := s2.GetInteraction(ctx, &v1alpha1.GetInteractionRequest{Agent: "bot", Id: ix1.GetId()})
+	if err != nil {
+		t.Fatalf("GetInteraction after restart: %v", err)
+	}
+	if len(got1.GetSteps()) != 2 {
+		t.Fatalf("GetInteraction after restart steps = %d, want 2 (input + function_call)", len(got1.GetSteps()))
+	}
+
+	approveRes, _ := structpb.NewValue(map[string]any{"approved": true})
+	ix2, err := s2.CreateInteraction(ctx, &v1alpha1.CreateInteractionRequest{
+		Agent:                 "bot",
+		PreviousInteractionId: ix1.GetId(),
+		Inputs: []*v1alpha1.Step{{Type: &v1alpha1.Step_FunctionResult{FunctionResult: &v1alpha1.FunctionResultStep{
+			CallId: "call-approve",
+			Name:   "approve_patch",
+			Result: approveRes,
+		}}}},
+	})
+	if err != nil {
+		t.Fatalf("Turn 2: %v", err)
+	}
+	if ix2.GetStatus() != v1alpha1.InteractionStatus_INTERACTION_STATUS_COMPLETED || ix2.GetPreviousInteractionId() != ix1.GetId() {
+		t.Fatalf("Turn 2 = %+v", ix2)
+	}
+	if len(ix2.GetSteps()) != 1 {
+		t.Fatalf("Turn 2 returned %d steps, want 1 produced step", len(ix2.GetSteps()))
+	}
+
+	// Verify Gemini Turn 2 received the full replayed history: [user_input, function_call, function_result].
+	reqs := g2.requests()
+	if len(reqs) != 1 {
+		t.Fatalf("Turn 2 Gemini calls = %d, want 1", len(reqs))
+	}
+	inputs, _ := reqs[0]["input"].([]any)
+	if len(inputs) != 3 {
+		t.Fatalf("Turn 2 Gemini input len = %d (%v), want 3", len(inputs), inputs)
+	}
+	wantTypes := []string{"user_input", "function_call", "function_result"}
+	for i, want := range wantTypes {
+		step, _ := inputs[i].(map[string]any)
+		if step["type"] != want {
+			t.Errorf("input[%d].type = %v, want %q", i, step["type"], want)
+		}
+	}
+
+	// CancelInteraction on a persisted REQUIRES_ACTION interaction also survives restart.
+	s3 := NewServer(agents, WithBaseURL("https://gemini.test"), WithHTTPClient(&http.Client{Transport: g2}), WithStore(st))
+	cancelled, err := s3.CancelInteraction(ctx, &v1alpha1.CancelInteractionRequest{Agent: "bot", Id: ix1.GetId()})
+	if err != nil {
+		t.Fatalf("CancelInteraction after restart: %v", err)
+	}
+	if cancelled.GetStatus() != v1alpha1.InteractionStatus_INTERACTION_STATUS_CANCELLED {
+		t.Fatalf("cancelled status = %v, want CANCELLED", cancelled.GetStatus())
+	}
+}
+
+func TestInteractions_PreviousInteractionErrors(t *testing.T) {
+	st := memory.NewStore()
+	agents := staticResolver{
+		"default/bot":   {Model: "gemini-test", APIKey: "k"},
+		"default/other": {Model: "gemini-test", APIKey: "k"},
+	}
+	ctx := context.Background()
+
+	// Seed a failed, cancelled, in-progress, and cyclic interaction.
+	for _, ix := range []*v1alpha1.Interaction{
+		{Id: "failed-ix", Atespace: "default", Agent: "bot", Status: v1alpha1.InteractionStatus_INTERACTION_STATUS_FAILED},
+		{Id: "cancelled-ix", Atespace: "default", Agent: "bot", Status: v1alpha1.InteractionStatus_INTERACTION_STATUS_CANCELLED},
+		{Id: "running-ix", Atespace: "default", Agent: "bot", Status: v1alpha1.InteractionStatus_INTERACTION_STATUS_IN_PROGRESS},
+		{Id: "other-agent-ix", Atespace: "default", Agent: "other", Status: v1alpha1.InteractionStatus_INTERACTION_STATUS_COMPLETED},
+		{Id: "cyc-a", Atespace: "default", Agent: "bot", PreviousInteractionId: "cyc-b", Status: v1alpha1.InteractionStatus_INTERACTION_STATUS_COMPLETED},
+		{Id: "cyc-b", Atespace: "default", Agent: "bot", PreviousInteractionId: "cyc-a", Status: v1alpha1.InteractionStatus_INTERACTION_STATUS_COMPLETED},
+	} {
+		if err := st.SaveInteraction(ctx, ix.Id, ix); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Seed a chain deeper than maxInteractionChainDepth.
+	prev := ""
+	for i := range maxInteractionChainDepth + 2 {
+		id := fmt.Sprintf("deep-%d", i)
+		if err := st.SaveInteraction(ctx, "deep-0", &v1alpha1.Interaction{
+			Id:                    id,
+			Atespace:              "default",
+			Agent:                 "bot",
+			PreviousInteractionId: prev,
+			Status:                v1alpha1.InteractionStatus_INTERACTION_STATUS_COMPLETED,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		prev = id
+	}
+
+	g := &fakeGemini{t: t, respond: reply(http.StatusOK, completedReply)}
+	s := NewServer(agents, WithBaseURL("https://gemini.test"), WithHTTPClient(&http.Client{Transport: g}), WithStore(st))
+
+	tests := []struct {
+		name   string
+		prevID string
+		want   codes.Code
+	}{
+		{"missing", "does-not-exist", codes.NotFound},
+		{"other agent", "other-agent-ix", codes.NotFound},
+		{"failed prev", "failed-ix", codes.FailedPrecondition},
+		{"cancelled prev", "cancelled-ix", codes.FailedPrecondition},
+		{"in_progress prev", "running-ix", codes.FailedPrecondition},
+		{"cycle", "cyc-a", codes.FailedPrecondition},
+		{"too deep", prev, codes.FailedPrecondition},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := s.CreateInteraction(ctx, &v1alpha1.CreateInteractionRequest{
+				Agent:                 "bot",
+				PreviousInteractionId: tt.prevID,
+			})
+			if got := status.Code(err); got != tt.want {
+				t.Errorf("CreateInteraction(prev=%q) code = %v (%v), want %v", tt.prevID, got, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestInteractions_RunInSandboxLoopAndSessionID(t *testing.T) {
+	st := memory.NewStore()
+	agents := staticResolver{"default/bug-fixer": {
+		Model:     "gemini-test",
+		APIKey:    "secret-api-key",
+		Workspace: &v1alpha1.WorkspaceRef{Name: "calc-repo"},
+	}}
+	ctx := context.Background()
+
+	var taskSeq atomic.Int32
+	sb := &fakeSandbox{fn: func(_ context.Context, req SandboxRequest) (SandboxResult, error) {
+		n := taskSeq.Add(1)
+		taskName := fmt.Sprintf("bug-fixer-000%d", n)
+		if n == 1 {
+			return SandboxResult{Task: taskName, ExitCode: 1, Output: "AssertionError: -1 != 5"}, nil
+		}
+		return SandboxResult{Task: taskName, ExitCode: 0, Output: "OK"}, nil
+	}}
+
+	var turn1Call atomic.Int32
+	g1 := &fakeGemini{t: t, respond: func(body map[string]any) (int, string) {
+		// Built-in run_in_sandbox must be injected alongside client tool approve_patch.
+		tools, _ := body["tools"].([]any)
+		var toolNames []string
+		for _, item := range tools {
+			m, _ := item.(map[string]any)
+			toolNames = append(toolNames, fmt.Sprint(m["name"]))
+		}
+		if !reflect.DeepEqual(toolNames, []string{"approve_patch", RunInSandboxToolName}) {
+			t.Errorf("tools sent to Gemini = %v, want [approve_patch run_in_sandbox]", toolNames)
+		}
+		if turn1Call.Add(1) == 1 {
+			return http.StatusOK, `{"id":"g1","status":"requires_action","steps":[
+			  {"type":"function_call","id":"sb-1","name":"run_in_sandbox","arguments":{"command":["python3","-m","unittest"]}}
+			]}`
+		}
+		return http.StatusOK, `{"id":"g2","status":"requires_action","steps":[
+		  {"type":"function_call","id":"c-approve","name":"approve_patch","arguments":{"summary":"fix add"}}
+		]}`
+	}}
+
+	clientTools := []*v1alpha1.Tool{{Type: &v1alpha1.Tool_Function{Function: &v1alpha1.FunctionDeclaration{
+		Name:        "approve_patch",
+		Description: "Ask human approval",
+	}}}}
+
+	s1 := NewServer(agents, WithBaseURL("https://gemini.test"), WithHTTPClient(&http.Client{Transport: g1}), WithStore(st), WithSandboxRunner(sb))
+	ix1, err := s1.CreateInteraction(ctx, &v1alpha1.CreateInteractionRequest{
+		Agent:  "bug-fixer",
+		Inputs: []*v1alpha1.Step{userText("Run tests and propose a fix.")},
+		Tools:  clientTools,
+	})
+	if err != nil {
+		t.Fatalf("Turn 1: %v", err)
+	}
+	if ix1.GetStatus() != v1alpha1.InteractionStatus_INTERACTION_STATUS_REQUIRES_ACTION {
+		t.Fatalf("Turn 1 status = %v, want REQUIRES_ACTION", ix1.GetStatus())
+	}
+	// Produced steps: [function_call(run_in_sandbox), function_result(run_in_sandbox), function_call(approve_patch)].
+	if len(ix1.GetSteps()) != 3 {
+		t.Fatalf("Turn 1 steps = %d, want 3: %v", len(ix1.GetSteps()), ix1.GetSteps())
+	}
+	fr1 := ix1.GetSteps()[1].GetFunctionResult()
+	if !fr1.GetIsError() || fr1.GetCallId() != "sb-1" {
+		t.Fatalf("Turn 1 sandbox function_result = %+v, want is_error=true call_id=sb-1", fr1)
+	}
+	fr1Map := fr1.GetResult().GetStructValue().AsMap()
+	if fr1Map["task"] != "bug-fixer-0001" || fr1Map["exitCode"] != 1.0 || fr1Map["output"] != "AssertionError: -1 != 5" {
+		t.Errorf("Turn 1 sandbox result = %v", fr1Map)
+	}
+
+	// Simulate server restart and continue Turn 2 with previous_interaction_id = ix1.Id.
+	var turn2Call atomic.Int32
+	g2 := &fakeGemini{t: t, respond: func(body map[string]any) (int, string) {
+		if turn2Call.Add(1) == 1 {
+			return http.StatusOK, `{"id":"g3","status":"requires_action","steps":[
+			  {"type":"function_call","id":"sb-2","name":"run_in_sandbox","arguments":{"script":"apply_fix && python3 -m unittest"}}
+			]}`
+		}
+		return http.StatusOK, `{"id":"g4","status":"completed","steps":[
+		  {"type":"model_output","content":[{"type":"text","text":"Tests pass!"}]}
+		]}`
+	}}
+	s2 := NewServer(agents, WithBaseURL("https://gemini.test"), WithHTTPClient(&http.Client{Transport: g2}), WithStore(st), WithSandboxRunner(sb))
+
+	approveVal, _ := structpb.NewValue(map[string]any{"approved": true})
+	ix2, err := s2.CreateInteraction(ctx, &v1alpha1.CreateInteractionRequest{
+		Agent:                 "bug-fixer",
+		PreviousInteractionId: ix1.GetId(),
+		Inputs: []*v1alpha1.Step{{Type: &v1alpha1.Step_FunctionResult{FunctionResult: &v1alpha1.FunctionResultStep{
+			CallId: "c-approve",
+			Name:   "approve_patch",
+			Result: approveVal,
+		}}}},
+		Tools: clientTools,
+	})
+	if err != nil {
+		t.Fatalf("Turn 2: %v", err)
+	}
+	if ix2.GetStatus() != v1alpha1.InteractionStatus_INTERACTION_STATUS_COMPLETED {
+		t.Fatalf("Turn 2 status = %v, want COMPLETED", ix2.GetStatus())
+	}
+	if len(ix2.GetSteps()) != 3 {
+		t.Fatalf("Turn 2 steps = %d, want 3 (fc_sb2, fr_sb2, model_output)", len(ix2.GetSteps()))
+	}
+	if fr2 := ix2.GetSteps()[1].GetFunctionResult(); fr2.GetIsError() {
+		t.Errorf("Turn 2 sandbox function_result IsError = true, want false")
+	}
+
+	// Both sandbox tasks share the root interaction's ID as SessionID.
+	sbCalls := sb.calls()
+	if len(sbCalls) != 2 {
+		t.Fatalf("sandbox calls = %d, want 2", len(sbCalls))
+	}
+	if sbCalls[0].SessionID != ix1.GetId() || sbCalls[1].SessionID != ix1.GetId() {
+		t.Errorf("sandbox sessionIDs = (%q, %q), want both %q", sbCalls[0].SessionID, sbCalls[1].SessionID, ix1.GetId())
+	}
+	if !reflect.DeepEqual(sbCalls[1].Command, []string{"sh", "-c", "apply_fix && python3 -m unittest"}) {
+		t.Errorf("Turn 2 sandbox command = %v", sbCalls[1].Command)
+	}
+}
+
+func TestInteractions_RunInSandboxEdgeCases(t *testing.T) {
+	agents := staticResolver{"default/bot": {
+		Model:     "gemini-test",
+		APIKey:    "k",
+		Workspace: &v1alpha1.WorkspaceRef{Name: "ws"},
+	}}
+	ctx := context.Background()
+
+	t.Run("client tool collision rejected", func(t *testing.T) {
+		sb := &fakeSandbox{fn: func(context.Context, SandboxRequest) (SandboxResult, error) {
+			return SandboxResult{}, nil
+		}}
+		g := &fakeGemini{t: t, respond: reply(http.StatusOK, completedReply)}
+		s := NewServer(agents, WithBaseURL("https://gemini.test"), WithHTTPClient(&http.Client{Transport: g}), WithSandboxRunner(sb))
+		_, err := s.CreateInteraction(ctx, &v1alpha1.CreateInteractionRequest{
+			Agent: "bot",
+			Tools: []*v1alpha1.Tool{{Type: &v1alpha1.Tool_Function{Function: &v1alpha1.FunctionDeclaration{Name: RunInSandboxToolName}}}},
+		})
+		if status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("got %v, want InvalidArgument", err)
+		}
+	})
+
+	t.Run("max tool turns fails cleanly", func(t *testing.T) {
+		sb := &fakeSandbox{fn: func(context.Context, SandboxRequest) (SandboxResult, error) {
+			return SandboxResult{Task: "t", ExitCode: 0, Output: "ok"}, nil
+		}}
+		g := &fakeGemini{t: t, respond: reply(http.StatusOK, `{"id":"g","status":"requires_action","steps":[
+		  {"type":"function_call","id":"c1","name":"run_in_sandbox","arguments":{"command":["true"]}}
+		]}`)}
+		s := NewServer(agents, WithBaseURL("https://gemini.test"), WithHTTPClient(&http.Client{Transport: g}), WithSandboxRunner(sb))
+		ix, err := s.CreateInteraction(ctx, &v1alpha1.CreateInteractionRequest{Agent: "bot", Inputs: []*v1alpha1.Step{userText("loop")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ix.GetStatus() != v1alpha1.InteractionStatus_INTERACTION_STATUS_FAILED || ix.GetError().GetCode() != "MAX_TOOL_TURNS" {
+			t.Fatalf("got status=%v err=%v, want FAILED MAX_TOOL_TURNS", ix.GetStatus(), ix.GetError())
+		}
+		if len(sb.calls()) != defaultMaxToolTurns-1 {
+			t.Errorf("sandbox calls = %d, want %d", len(sb.calls()), defaultMaxToolTurns-1)
+		}
+	})
+
+	t.Run("mixed sandbox and client tool calls stop with requires_action", func(t *testing.T) {
+		sb := &fakeSandbox{fn: func(context.Context, SandboxRequest) (SandboxResult, error) {
+			return SandboxResult{Task: "t-mix", ExitCode: 0, Output: "done"}, nil
+		}}
+		g := &fakeGemini{t: t, respond: reply(http.StatusOK, `{"id":"g","status":"requires_action","steps":[
+		  {"type":"function_call","id":"s1","name":"run_in_sandbox","arguments":{"command":["echo","hi"]}},
+		  {"type":"function_call","id":"c1","name":"approve","arguments":{}}
+		]}`)}
+		s := NewServer(agents, WithBaseURL("https://gemini.test"), WithHTTPClient(&http.Client{Transport: g}), WithSandboxRunner(sb))
+		ix, err := s.CreateInteraction(ctx, &v1alpha1.CreateInteractionRequest{Agent: "bot", Inputs: []*v1alpha1.Step{userText("both")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ix.GetStatus() != v1alpha1.InteractionStatus_INTERACTION_STATUS_REQUIRES_ACTION {
+			t.Fatalf("status = %v, want REQUIRES_ACTION", ix.GetStatus())
+		}
+		if len(sb.calls()) != 1 || len(ix.GetSteps()) != 3 {
+			t.Fatalf("sandbox calls=%d steps=%d, want 1 and 3", len(sb.calls()), len(ix.GetSteps()))
+		}
+	})
+
+	t.Run("sandbox runner error reported as function_result error", func(t *testing.T) {
+		sb := &fakeSandbox{fn: func(context.Context, SandboxRequest) (SandboxResult, error) {
+			return SandboxResult{Task: "t-err"}, errors.New("cluster quota exceeded")
+		}}
+		var calls atomic.Int32
+		g := &fakeGemini{t: t, respond: func(map[string]any) (int, string) {
+			if calls.Add(1) == 1 {
+				return http.StatusOK, `{"id":"g","status":"requires_action","steps":[
+				  {"type":"function_call","id":"s1","name":"run_in_sandbox","arguments":{"command":["echo","hi"]}}
+				]}`
+			}
+			return http.StatusOK, `{"id":"g2","status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"Handled error."}]}]}`
+		}}
+		s := NewServer(agents, WithBaseURL("https://gemini.test"), WithHTTPClient(&http.Client{Transport: g}), WithSandboxRunner(sb))
+		ix, err := s.CreateInteraction(ctx, &v1alpha1.CreateInteractionRequest{Agent: "bot", Inputs: []*v1alpha1.Step{userText("try")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ix.GetStatus() != v1alpha1.InteractionStatus_INTERACTION_STATUS_COMPLETED {
+			t.Fatalf("status = %v, want COMPLETED", ix.GetStatus())
+		}
+		fr := ix.GetSteps()[1].GetFunctionResult()
+		if !fr.GetIsError() || !strings.Contains(fr.GetResult().GetStructValue().AsMap()["output"].(string), "cluster quota exceeded") {
+			t.Fatalf("function_result = %+v, want error with quota message", fr)
+		}
+	})
+
+	t.Run("cancel during sandbox execution", func(t *testing.T) {
+		started := make(chan struct{})
+		sb := &fakeSandbox{fn: func(sctx context.Context, _ SandboxRequest) (SandboxResult, error) {
+			close(started)
+			<-sctx.Done()
+			return SandboxResult{Task: "t-cancel"}, sctx.Err()
+		}}
+		g := &fakeGemini{t: t, respond: reply(http.StatusOK, `{"id":"g","status":"requires_action","steps":[
+		  {"type":"function_call","id":"s1","name":"run_in_sandbox","arguments":{"command":["sleep","60"]}}
+		]}`)}
+		s := NewServer(agents, WithBaseURL("https://gemini.test"), WithHTTPClient(&http.Client{Transport: g}), WithSandboxRunner(sb))
+		ix, err := s.CreateInteraction(ctx, &v1alpha1.CreateInteractionRequest{Agent: "bot", Background: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-started
+		if _, err := s.CancelInteraction(ctx, &v1alpha1.CancelInteractionRequest{Agent: "bot", Id: ix.GetId()}); err != nil {
+			t.Fatalf("CancelInteraction: %v", err)
+		}
+		waitForStatus(t, s, ix.GetId(), v1alpha1.InteractionStatus_INTERACTION_STATUS_CANCELLED)
+	})
+}
+
+func TestInteractions_PlainHTTPBaseURL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1beta/interactions" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"local-1","status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"from http mock"}]}]}`))
+	}))
+	defer srv.Close()
+
+	s := NewServer(staticResolver{"default/bot": {Model: "m", APIKey: "k"}}, WithBaseURL(srv.URL))
+	ix, err := s.CreateInteraction(context.Background(), &v1alpha1.CreateInteractionRequest{
+		Agent:  "bot",
+		Inputs: []*v1alpha1.Step{userText("hello")},
+	})
+	if err != nil {
+		t.Fatalf("CreateInteraction over http://: %v", err)
+	}
+	if ix.GetStatus() != v1alpha1.InteractionStatus_INTERACTION_STATUS_COMPLETED {
+		t.Fatalf("status = %v, want COMPLETED", ix.GetStatus())
 	}
 }

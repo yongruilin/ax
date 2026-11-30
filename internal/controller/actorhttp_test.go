@@ -150,3 +150,62 @@ func TestHTTPSetupRunner_NoRouter(t *testing.T) {
 		t.Errorf("RunSetup took %v; without a router URL it must fail at once", time.Since(start))
 	}
 }
+
+func TestTaskManager_WaitCommandResultAndGetTaskOutput(t *testing.T) {
+	var calls atomic.Int32
+	var gotTarget atomic.Value
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+v1alpha1.RunnerOutputPath, func(w http.ResponseWriter, r *http.Request) {
+		gotTarget.Store(r.Header.Get("ate-target-actor"))
+		n := calls.Add(1)
+		switch {
+		case n == 1:
+			http.Error(w, "runner starting", http.StatusServiceUnavailable)
+		case n == 2:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"done":false,"exitCode":0,"output":""}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"done":true,"exitCode":1,"output":"AssertionError\n"}`))
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	tm := controller.NewTaskManager(nil)
+	tm.RouterURL = srv.URL
+	tm.CommandPollInterval = 10 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := tm.WaitCommandResult(ctx, "team-a", "task-1")
+	if err != nil {
+		t.Fatalf("WaitCommandResult: %v", err)
+	}
+	if !res.Done || res.ExitCode != 1 || res.Output != "AssertionError\n" {
+		t.Fatalf("WaitCommandResult = %+v, want done=true exitCode=1 output=AssertionError\\n", res)
+	}
+	if got := calls.Load(); got != 3 {
+		t.Errorf("polls = %d, want 3 (503, done=false, done=true)", got)
+	}
+	if target, _ := gotTarget.Load().(string); target != "team-a/task-1" {
+		t.Errorf("ate-target-actor = %q, want team-a/task-1", target)
+	}
+
+	single, err := tm.GetTaskOutput(ctx, &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Atespace: "team-a", Name: "task-1"},
+	})
+	if err != nil || !single.Done || single.ExitCode != 1 || single.Output != "AssertionError\n" {
+		t.Fatalf("GetTaskOutput = %+v, %v; want done=true exitCode=1", single, err)
+	}
+
+	// No router fails immediately without sleeping.
+	tmNoRouter := controller.NewTaskManager(nil)
+	start := time.Now()
+	if _, err := tmNoRouter.WaitCommandResult(ctx, "default", "task-1"); err == nil || !strings.Contains(err.Error(), "router URL is not set") {
+		t.Fatalf("WaitCommandResult(no router) = %v, want router URL error", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Errorf("WaitCommandResult(no router) took %v, want immediate failure", time.Since(start))
+	}
+}

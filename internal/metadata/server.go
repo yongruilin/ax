@@ -16,6 +16,7 @@ package metadata
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -60,6 +61,15 @@ type Server struct {
 	pushes              chan Push
 	assignmentCh        chan struct{}
 	assignmentOnce      sync.Once
+	commandResult       CommandResult
+}
+
+// CommandResult is the exit status and captured output of a task's command,
+// served on v1alpha1.RunnerOutputPath.
+type CommandResult struct {
+	Done     bool   `json:"done"`
+	ExitCode int    `json:"exitCode"`
+	Output   string `json:"output"`
 }
 
 // Push is work ax-server pushed to the runner (see v1alpha1.RunnerSetupPath and
@@ -129,6 +139,7 @@ func NewServer(port int, task *v1alpha1.Task, ws *v1alpha1.Workspace, opts ...Se
 	probeMux := http.NewServeMux()
 	probeMux.HandleFunc("/healthz", s.handleHealthz)
 	probeMux.HandleFunc("/readyz", s.handleReadyz)
+	probeMux.HandleFunc("GET "+v1alpha1.RunnerOutputPath, s.handleOutput)
 	if opt.AcceptPushes {
 		probeMux.HandleFunc("POST "+v1alpha1.RunnerSetupPath, s.handleSetupPush)
 		probeMux.HandleFunc("POST "+v1alpha1.RunnerTaskPath, s.handleTaskPush)
@@ -307,6 +318,18 @@ func (s *Server) SetSetupFailed(err error) {
 	s.setupFailure = err.Error()
 }
 
+// SetCommandResult records the exit code and captured output of the task's
+// command so GET v1alpha1.RunnerOutputPath reports done=true.
+func (s *Server) SetCommandResult(exitCode int, output string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.commandResult = CommandResult{
+		Done:     true,
+		ExitCode: exitCode,
+		Output:   output,
+	}
+}
+
 // Pushes delivers the work the push endpoints accept, at most one setup push
 // and one task push. Only a server with ServerOptions.AcceptPushes gets any.
 func (s *Server) Pushes() <-chan Push {
@@ -316,6 +339,17 @@ func (s *Server) Pushes() <-chan Push {
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok\n"))
+}
+
+func (s *Server) handleOutput(w http.ResponseWriter, _ *http.Request) {
+	s.mu.RLock()
+	res := s.commandResult
+	s.mu.RUnlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(res); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+	}
 }
 
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {

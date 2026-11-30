@@ -26,14 +26,17 @@
 package runner
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -53,6 +56,14 @@ const (
 	// stopGracePeriod is how long a running task command gets to exit after
 	// SIGTERM before it is killed during shutdown.
 	stopGracePeriod = 10 * time.Second
+
+	// maxCommandOutputBytes caps the command output captured for
+	// GET v1alpha1.RunnerOutputPath.
+	maxCommandOutputBytes = 64 << 10
+	// commandWaitDelay bounds how long cmd.Wait waits for stdout/stderr pipes
+	// to close after the command exits (e.g., if a background child inherited
+	// the descriptors).
+	commandWaitDelay = 2 * time.Second
 )
 
 // DefaultWorkspacePath is the command's working directory unless the task's
@@ -267,11 +278,13 @@ func runTask(ctx context.Context, cfg Config, metaServer *metadata.Server, task 
 		return nil
 	}
 
+	capture := &cappedBuffer{limit: maxCommandOutputBytes}
 	cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
 	cmd.Dir = wsPath
 	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd.Stdout = io.MultiWriter(os.Stdout, capture)
+	cmd.Stderr = io.MultiWriter(os.Stderr, capture)
+	cmd.WaitDelay = commandWaitDelay
 	cmd.Env = append(commandEnv(task, metadataURL, wsPath), files.env...)
 	// A dedicated process group lets shutdown signal the command together with
 	// anything it spawned.
@@ -300,11 +313,14 @@ func runTask(ctx context.Context, cfg Config, metaServer *metadata.Server, task 
 		if launched && err == nil {
 			markLauncherDone(wsPath, files)
 		}
+		metaServer.SetCommandResult(commandExitCode(cmd), readCommandOutput(wsPath, capture.String()))
 		reportExit(cfg, cmd, err)
 		// Keep the sandbox up and inspectable until told to stop.
 		<-ctx.Done()
 	case <-ctx.Done():
-		reportExit(cfg, cmd, stopCommand(cmd, exited))
+		err := stopCommand(cmd, exited)
+		metaServer.SetCommandResult(commandExitCode(cmd), readCommandOutput(wsPath, capture.String()))
+		reportExit(cfg, cmd, err)
 	}
 	return nil
 }
@@ -361,10 +377,7 @@ func stopCommand(cmd *exec.Cmd, exited <-chan error) error {
 
 // reportExit logs how the command finished and notifies the OnCommandExit hook.
 func reportExit(cfg Config, cmd *exec.Cmd, err error) {
-	exit := CommandExit{Pid: cmd.Process.Pid, ExitCode: -1, Err: err}
-	if cmd.ProcessState != nil {
-		exit.ExitCode = cmd.ProcessState.ExitCode()
-	}
+	exit := CommandExit{Pid: cmd.Process.Pid, ExitCode: commandExitCode(cmd), Err: err}
 	if err != nil {
 		slog.Error("task command exited with error", "pid", exit.Pid, "exitCode", exit.ExitCode, "error", err)
 	} else {
@@ -373,6 +386,55 @@ func reportExit(cfg Config, cmd *exec.Cmd, err error) {
 	if cfg.OnCommandExit != nil {
 		cfg.OnCommandExit(exit)
 	}
+}
+
+func commandExitCode(cmd *exec.Cmd) int {
+	if cmd.ProcessState != nil {
+		return cmd.ProcessState.ExitCode()
+	}
+	return -1
+}
+
+// readCommandOutput returns the content of AX_OUTPUT_FILE when the command
+// wrote a non-empty file, capped at maxCommandOutputBytes; otherwise it
+// returns the captured stdout and stderr.
+func readCommandOutput(wsPath, captured string) string {
+	f, err := os.Open(outputPath(wsPath))
+	if err == nil {
+		defer func() { _ = f.Close() }()
+		if data, err := io.ReadAll(io.LimitReader(f, maxCommandOutputBytes)); err == nil && len(data) > 0 {
+			return string(data)
+		}
+	}
+	return captured
+}
+
+// cappedBuffer is a thread-safe bytes.Buffer that retains at most limit bytes
+// while accepting further writes without error so stdout/stderr pipes never
+// fail with EPIPE.
+type cappedBuffer struct {
+	mu    sync.Mutex
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if rem := b.limit - b.buf.Len(); rem > 0 {
+		if len(p) > rem {
+			b.buf.Write(p[:rem])
+		} else {
+			b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *cappedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 // commandEnv builds the environment for the task command: the runner's own

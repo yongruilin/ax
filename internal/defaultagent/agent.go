@@ -22,8 +22,10 @@ import (
 
 	"github.com/google/ax/internal/model"
 	"github.com/google/ax/internal/store"
+	"github.com/google/ax/pkg/apis/v1alpha1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // Agent is what the default agent needs to know about an agent to run its
@@ -38,6 +40,11 @@ type Agent struct {
 	// GenerationConfig is the agent's Interactions API generation_config,
 	// which the request's generation_config overrides field by field.
 	GenerationConfig map[string]any
+	// Workspace is the Agent's optional workspace binding. When set, the
+	// default agent offers the server-side run_in_sandbox tool.
+	Workspace *v1alpha1.WorkspaceRef
+	// Gateway is the Agent's optional gateway binding applied to sandbox tasks.
+	Gateway *v1alpha1.GatewayRef
 }
 
 // AgentResolver looks up the agent an interaction is for. Errors should be
@@ -86,6 +93,12 @@ func (r *StoreResolver) ResolveAgent(ctx context.Context, atespace, name string)
 	agent := &Agent{
 		Model:  spec.GetModel(),
 		APIKey: apiKey,
+	}
+	if ws := a.GetSpec().GetWorkspace(); ws != nil {
+		agent.Workspace = proto.CloneOf(ws)
+	}
+	if gw := a.GetSpec().GetGateway(); gw != nil {
+		agent.Gateway = proto.CloneOf(gw)
 	}
 	if agent.Model == "" {
 		agent.Model = model.DefaultModel

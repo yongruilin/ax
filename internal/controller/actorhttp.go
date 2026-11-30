@@ -17,6 +17,7 @@ package controller
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -32,9 +33,18 @@ const (
 	// workspaceCheckPath reports whether the runner has finished the work
 	// pushed to it (see v1alpha1.RunnerSetupPath).
 	workspaceCheckPath = "/readyz?check=workspace"
-	// maxRunnerReplyBytes caps how much of a runner reply is read.
-	maxRunnerReplyBytes = 64 << 10
+	// maxRunnerReplyBytes caps how much of a runner reply is read. Large
+	// enough to hold a JSON-escaped 64 KiB command output without truncation.
+	maxRunnerReplyBytes = 512 << 10
 )
+
+// CommandResult is the exit status and captured output reported by a task's
+// runner on v1alpha1.RunnerOutputPath.
+type CommandResult struct {
+	Done     bool   `json:"done"`
+	ExitCode int    `json:"exitCode"`
+	Output   string `json:"output"`
+}
 
 // errSetupFailed marks the runner's report that workspace setup failed, as
 // opposed to the runner being unreachable or still busy.
@@ -138,4 +148,61 @@ func taskPushBody(task *v1alpha1.Task, ws *v1alpha1.Workspace) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// getCommandResult queries v1alpha1.RunnerOutputPath once on the actor's
+// runner via atenet-router.
+func getCommandResult(ctx context.Context, client *http.Client, routerURL, atespace, actor string) (CommandResult, error) {
+	code, reply, err := actorRequest(ctx, client, routerURL, atespace, actor, http.MethodGet, v1alpha1.RunnerOutputPath, nil)
+	if err != nil {
+		return CommandResult{}, err
+	}
+	if code != http.StatusOK {
+		return CommandResult{}, fmt.Errorf("runner returned HTTP %d for %s: %s", code, v1alpha1.RunnerOutputPath, reply)
+	}
+	var res CommandResult
+	if err := json.Unmarshal([]byte(reply), &res); err != nil {
+		return CommandResult{}, fmt.Errorf("decoding runner output: %w", err)
+	}
+	return res, nil
+}
+
+// waitCommandResult polls v1alpha1.RunnerOutputPath until the command reports
+// done=true or ctx is done, retrying transient errors and backing off from
+// initialInterval up to maxInterval. It fails immediately with errNoRouter when
+// routerURL is empty.
+func waitCommandResult(ctx context.Context, client *http.Client, routerURL, atespace, actor string, initialInterval, maxInterval time.Duration) (CommandResult, error) {
+	if initialInterval <= 0 {
+		initialInterval = 250 * time.Millisecond
+	}
+	if maxInterval < initialInterval {
+		maxInterval = initialInterval
+	}
+	interval := initialInterval
+	var lastErr error
+	for {
+		res, err := getCommandResult(ctx, client, routerURL, atespace, actor)
+		if errors.Is(err, errNoRouter) {
+			return CommandResult{}, err
+		}
+		if err == nil {
+			if res.Done {
+				return res, nil
+			}
+			lastErr = nil
+		} else {
+			lastErr = err
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			if lastErr != nil {
+				return CommandResult{}, fmt.Errorf("waiting for command output from actor %s/%s: %w (last error: %v)", atespace, actor, ctx.Err(), lastErr)
+			}
+			return CommandResult{}, fmt.Errorf("waiting for command output from actor %s/%s: %w", atespace, actor, ctx.Err())
+		case <-timer.C:
+		}
+		interval = min(interval*2, maxInterval)
+	}
 }

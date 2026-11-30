@@ -105,3 +105,31 @@ func TestSnakeCase(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreResolver_WorkspaceAndGateway(t *testing.T) {
+	ctx := context.Background()
+	st := memory.NewStore()
+	if err := st.SaveAgent(ctx, &v1alpha1.Agent{
+		Metadata: &v1alpha1.ObjectMeta{Name: "coder", Atespace: "default"},
+		Spec: &v1alpha1.AgentSpec{
+			Workspace: &v1alpha1.WorkspaceRef{Name: "calc-repo", Path: "/work"},
+			Gateway:   &v1alpha1.GatewayRef{Name: "egress-gw"},
+			Model:     &v1alpha1.ModelSpec{Provider: "google", Model: "gemini-3.8-flash"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := &StoreResolver{Store: st, Secret: func(context.Context, string, string, string) (string, error) {
+		return "k", nil
+	}}
+	got, err := r.ResolveAgent(ctx, "default", "coder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Workspace.GetName() != "calc-repo" || got.Workspace.GetPath() != "/work" {
+		t.Errorf("Workspace = %+v, want calc-repo /work", got.Workspace)
+	}
+	if got.Gateway.GetName() != "egress-gw" {
+		t.Errorf("Gateway = %+v, want egress-gw", got.Gateway)
+	}
+}

@@ -16,6 +16,7 @@ package metadata
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -363,5 +364,38 @@ func TestMetadataServer_PushesOffByDefault(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusOK {
 		t.Fatalf("task push without AcceptPushes: got %d, want it refused", resp.StatusCode)
+	}
+}
+
+func TestMetadataServer_OutputEndpoint(t *testing.T) {
+	srv := NewServer(0, nil, nil)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer srv.Stop(context.Background())
+
+	get := func() CommandResult {
+		t.Helper()
+		resp, err := http.Get("http://" + srv.probeAddr + v1alpha1.RunnerOutputPath)
+		if err != nil {
+			t.Fatalf("GET %s: %v", v1alpha1.RunnerOutputPath, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		var res CommandResult
+		if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+			t.Fatalf("decoding response: %v", err)
+		}
+		return res
+	}
+
+	if got := get(); got.Done || got.ExitCode != 0 || got.Output != "" {
+		t.Fatalf("initial output = %+v, want done=false", got)
+	}
+	srv.SetCommandResult(2, "line1\nline2\n")
+	if got := get(); !got.Done || got.ExitCode != 2 || got.Output != "line1\nline2\n" {
+		t.Fatalf("after SetCommandResult = %+v, want done=true exitCode=2 output=line1\\nline2\\n", got)
 	}
 }

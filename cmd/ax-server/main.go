@@ -53,6 +53,7 @@ func main() {
 		substratePlaintext   bool
 		routerURL            string
 		runnerVolumeImage    string
+		geminiBaseURL        string
 	)
 
 	flag.StringVar(&listenAddr, "addr", ":8080", "HTTP listen address")
@@ -66,6 +67,7 @@ func main() {
 	flag.BoolVar(&substratePlaintext, "substrate-plaintext", false, "Use insecure plaintext gRPC connection to Substrate")
 	flag.StringVar(&routerURL, "router-url", "https://atenet-router.ate-system.svc.cluster.local:443", "Agent Substrate router (atenet-router) base URL, no trailing slash")
 	flag.StringVar(&runnerVolumeImage, "runner-volume-image", "", "Digest-pinned runner volume image (Dockerfile.runner-volume) to mount read-only into task containers and run the runner from; empty runs the runner baked into the task image (env: AX_RUNNER_VOLUME_IMAGE)")
+	flag.StringVar(&geminiBaseURL, "gemini-base-url", defaultagent.DefaultBaseURL, "Gemini Interactions API base URL (env: GEMINI_API_BASE_URL)")
 	flag.Parse()
 
 	if envAddr := os.Getenv("ADDR"); envAddr != "" {
@@ -80,6 +82,9 @@ func main() {
 	if envImage := os.Getenv("AX_RUNNER_VOLUME_IMAGE"); envImage != "" {
 		runnerVolumeImage = envImage
 	}
+	if envGemini := os.Getenv("GEMINI_API_BASE_URL"); envGemini != "" {
+		geminiBaseURL = envGemini
+	}
 
 	logger := slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	slog.SetDefault(logger)
@@ -90,6 +95,10 @@ func main() {
 	}
 	if err := validateRouterURL(routerURL); err != nil {
 		slog.Error("invalid router URL", "error", err)
+		os.Exit(1)
+	}
+	if err := validateHTTPURL(geminiBaseURL); err != nil {
+		slog.Error("invalid Gemini base URL", "error", err)
 		os.Exit(1)
 	}
 
@@ -112,6 +121,7 @@ func main() {
 		"store", describeStore(storeURL),
 		"substrateEndpoint", substrateEndpoint,
 		"runnerVolumeImage", runnerVolumeImage,
+		"geminiBaseURL", geminiBaseURL,
 	)
 
 	openCtx, openCancel := context.WithTimeout(context.Background(), time.Minute)
@@ -152,7 +162,12 @@ func main() {
 		Locker:           backend,
 		WorkspaceManager: workspaces,
 	})
-	v1alpha1.RegisterInteractionsServiceServer(srv.GRPCServer(), defaultagent.NewServer(&defaultagent.StoreResolver{Store: backend}))
+	v1alpha1.RegisterInteractionsServiceServer(srv.GRPCServer(), defaultagent.NewServer(
+		&defaultagent.StoreResolver{Store: backend},
+		defaultagent.WithBaseURL(geminiBaseURL),
+		defaultagent.WithStore(backend),
+		defaultagent.WithSandboxRunner(defaultagent.NewTaskSandboxRunner(srv, manager)),
+	))
 
 	httpServer := &http.Server{
 		Addr:    listenAddr,
@@ -214,8 +229,12 @@ func validateRunnerVolumeImage(image string) error {
 // so it cannot be empty. ax-server reaches every actor through the router, so
 // a URL that cannot work is rejected at startup.
 func validateRouterURL(routerURL string) error {
-	if !strings.HasPrefix(routerURL, "http://") && !strings.HasPrefix(routerURL, "https://") {
-		return fmt.Errorf("%q must be an http:// or https:// URL", routerURL)
+	return validateHTTPURL(routerURL)
+}
+
+func validateHTTPURL(rawURL string) error {
+	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
+		return fmt.Errorf("%q must be an http:// or https:// URL", rawURL)
 	}
 	return nil
 }

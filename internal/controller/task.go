@@ -72,6 +72,11 @@ type TaskManager struct {
 	// not ready by then is recorded as still initializing.
 	WorkspaceReadyTimeout time.Duration
 
+	// CommandPollInterval overrides the polling interval used by
+	// WaitCommandResult. When zero, WaitCommandResult backs off from 250ms to
+	// 1s.
+	CommandPollInterval time.Duration
+
 	// RunnerVolumeImage, when set, is a digest-pinned runner volume image
 	// (Dockerfile.runner-volume) that task templates mount read-only and run
 	// the runner from, so task images do not need the runner baked in. It is
@@ -356,6 +361,32 @@ func (m *TaskManager) Resume(ctx context.Context, task *v1alpha1.Task, ws *v1alp
 	)
 
 	return nil
+}
+
+// GetTaskOutput fetches the current command result from task's runner via
+// atenet-router.
+func (m *TaskManager) GetTaskOutput(ctx context.Context, task *v1alpha1.Task) (CommandResult, error) {
+	if task == nil {
+		return CommandResult{}, errors.New("task is required")
+	}
+	atespace := task.GetMetadata().GetAtespace()
+	if atespace == "" {
+		atespace = v1alpha1.DefaultAtespace
+	}
+	return getCommandResult(ctx, m.httpClient, m.RouterURL, atespace, task.GetMetadata().GetName())
+}
+
+// WaitCommandResult polls GET v1alpha1.RunnerOutputPath on actor via
+// atenet-router until the task command finishes or ctx is done.
+func (m *TaskManager) WaitCommandResult(ctx context.Context, atespace, actor string) (CommandResult, error) {
+	if atespace == "" {
+		atespace = v1alpha1.DefaultAtespace
+	}
+	initial, maxInterval := 250*time.Millisecond, time.Second
+	if m.CommandPollInterval > 0 {
+		initial, maxInterval = m.CommandPollInterval, m.CommandPollInterval
+	}
+	return waitCommandResult(ctx, m.httpClient, m.RouterURL, atespace, actor, initial, maxInterval)
 }
 
 // conditionTrue reports whether the task currently has the given condition with status True.

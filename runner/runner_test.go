@@ -16,6 +16,7 @@ package runner_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -546,5 +547,74 @@ func TestRun_AwaitPushReportsSetupFailure(t *testing.T) {
 	}
 	if code := waitWorkspaceCheck(t, h.cfg.Port); code != http.StatusInternalServerError {
 		t.Fatalf("workspace check = %d, want 500", code)
+	}
+}
+
+type runnerOutput struct {
+	Done     bool   `json:"done"`
+	ExitCode int    `json:"exitCode"`
+	Output   string `json:"output"`
+}
+
+func fetchRunnerOutput(t *testing.T, port int) runnerOutput {
+	t.Helper()
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d%s", port, v1alpha1.RunnerOutputPath))
+	if err != nil {
+		t.Fatalf("GET %s: %v", v1alpha1.RunnerOutputPath, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s status = %d, want 200", v1alpha1.RunnerOutputPath, resp.StatusCode)
+	}
+	var out runnerOutput
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decoding %s: %v", v1alpha1.RunnerOutputPath, err)
+	}
+	return out
+}
+
+func TestRun_CapturesStdoutStderrOnOutputEndpoint(t *testing.T) {
+	h := newHarness(t)
+	h.task.Spec.Commands = []string{"sh", "-c", "echo stdout-msg; echo stderr-msg >&2; exit 2"}
+
+	exit := h.runUntilCommandExits(t)
+	if exit.ExitCode != 2 {
+		t.Fatalf("exitCode = %d, want 2", exit.ExitCode)
+	}
+	got := fetchRunnerOutput(t, h.cfg.Port)
+	if !got.Done || got.ExitCode != 2 {
+		t.Fatalf("output = %+v, want done=true exitCode=2", got)
+	}
+	if !strings.Contains(got.Output, "stdout-msg") || !strings.Contains(got.Output, "stderr-msg") {
+		t.Fatalf("output %q missing stdout-msg or stderr-msg", got.Output)
+	}
+}
+
+func TestRun_PrefersOutputFileOnOutputEndpoint(t *testing.T) {
+	h := newHarness(t)
+	h.task.Spec.Commands = []string{"sh", "-c", `echo noisy-log; printf 'structured-result' > "$AX_OUTPUT_FILE"`}
+
+	exit := h.runUntilCommandExits(t)
+	if exit.Err != nil || exit.ExitCode != 0 {
+		t.Fatalf("unexpected exit: %+v", exit)
+	}
+	got := fetchRunnerOutput(t, h.cfg.Port)
+	if !got.Done || got.ExitCode != 0 || got.Output != "structured-result" {
+		t.Fatalf("output = %+v, want done=true exitCode=0 output=structured-result", got)
+	}
+}
+
+func TestRun_CapsLargeCommandOutput(t *testing.T) {
+	h := newHarness(t)
+	// Emit 128 KiB of data; command must succeed and output must be capped at 64 KiB.
+	h.task.Spec.Commands = []string{"sh", "-c", "dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'a'"}
+
+	exit := h.runUntilCommandExits(t)
+	if exit.Err != nil || exit.ExitCode != 0 {
+		t.Fatalf("unexpected exit: %+v", exit)
+	}
+	got := fetchRunnerOutput(t, h.cfg.Port)
+	if !got.Done || got.ExitCode != 0 || len(got.Output) != 64<<10 {
+		t.Fatalf("output = done:%v exitCode:%d len:%d, want done:true exitCode:0 len:%d", got.Done, got.ExitCode, len(got.Output), 64<<10)
 	}
 }
