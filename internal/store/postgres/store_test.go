@@ -45,7 +45,7 @@ func openTest(t *testing.T, opts Options) *Store {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if _, err := s.pool.Exec(ctx, `TRUNCATE tasks, workspaces, gateways, models, locks`); err != nil {
+	if _, err := s.pool.Exec(ctx, `TRUNCATE tasks, workspaces, gateways, models, agents, interactions, locks`); err != nil {
 		t.Fatalf("truncating tables: %v", err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
@@ -55,7 +55,7 @@ func openTest(t *testing.T, opts Options) *Store {
 func TestCreateSchemaConcurrent(t *testing.T) {
 	s := openTest(t, Options{})
 	ctx := context.Background()
-	if _, err := s.pool.Exec(ctx, `DROP TABLE tasks, workspaces, gateways, models, locks`); err != nil {
+	if _, err := s.pool.Exec(ctx, `DROP TABLE tasks, workspaces, gateways, models, agents, interactions, locks`); err != nil {
 		t.Fatal(err)
 	}
 	// Simulate several replicas starting at once.
@@ -112,7 +112,7 @@ func TestListNewestFirst(t *testing.T) {
 
 	check := func(atespace string, limit, offset int64, want ...string) {
 		t.Helper()
-		tasks, err := s.ListTasks(ctx, atespace, limit, offset)
+		tasks, err := s.ListTasks(ctx, atespace, "", limit, offset)
 		if err != nil {
 			t.Fatalf("ListTasks(%q, %d, %d): %v", atespace, limit, offset, err)
 		}
@@ -415,5 +415,86 @@ func TestAgentCRUD(t *testing.T) {
 	}
 	if _, err := s.GetAgent(ctx, "default", "a"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("GetAgent after delete = %v, want ErrNotFound", err)
+	}
+}
+
+func TestListTasksBySession(t *testing.T) {
+	s := openTest(t, Options{})
+	ctx := t.Context()
+	for _, tc := range []struct {
+		atespace  string
+		name      string
+		sessionID string
+	}{
+		{"default", "t1", "sess-a"},
+		{"default", "t2", "sess-b"},
+		{"default", "t3", "sess-a"},
+		{"other", "t4", "sess-a"},
+	} {
+		if err := s.SaveTask(ctx, &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Atespace: tc.atespace, Name: tc.name},
+			Spec:     &v1alpha1.TaskSpec{SessionId: tc.sessionID},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := s.ListTasks(ctx, "default", "sess-a", 50, 0)
+	if err != nil {
+		t.Fatalf("ListTasks: %v", err)
+	}
+	var names []string
+	for _, task := range got {
+		names = append(names, task.GetMetadata().GetName())
+	}
+	if fmt.Sprint(names) != "[t3 t1]" {
+		t.Fatalf("ListTasks(default, sess-a) = %v, want [t3 t1]", names)
+	}
+
+	all, err := s.ListTasks(ctx, "*", "sess-a", 50, 0)
+	if err != nil || len(all) != 3 {
+		t.Fatalf("ListTasks(*, sess-a) = %d tasks, %v; want 3", len(all), err)
+	}
+}
+
+func TestInteractionSaveAndGet(t *testing.T) {
+	s := openTest(t, Options{})
+	ctx := t.Context()
+
+	if _, err := s.GetInteraction(ctx, "default", "bot", "missing"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetInteraction(missing) = %v, want ErrNotFound", err)
+	}
+
+	ix1 := &v1alpha1.Interaction{
+		Id:     "ix-1",
+		Agent:  "bot",
+		Status: v1alpha1.InteractionStatus_INTERACTION_STATUS_IN_PROGRESS,
+	}
+	if err := s.SaveInteraction(ctx, "", ix1); err != nil {
+		t.Fatalf("SaveInteraction: %v", err)
+	}
+	got, err := s.GetInteraction(ctx, "default", "bot", "ix-1")
+	if err != nil {
+		t.Fatalf("GetInteraction: %v", err)
+	}
+	if got.GetAtespace() != "default" || got.GetStatus() != v1alpha1.InteractionStatus_INTERACTION_STATUS_IN_PROGRESS {
+		t.Fatalf("GetInteraction = %+v, want atespace=default status=IN_PROGRESS", got)
+	}
+
+	got.Status = v1alpha1.InteractionStatus_INTERACTION_STATUS_COMPLETED
+	if err := s.SaveInteraction(ctx, "ignored-on-update", got); err != nil {
+		t.Fatalf("SaveInteraction update: %v", err)
+	}
+	got2, err := s.GetInteraction(ctx, "default", "bot", "ix-1")
+	if err != nil || got2.GetStatus() != v1alpha1.InteractionStatus_INTERACTION_STATUS_COMPLETED {
+		t.Fatalf("GetInteraction after update = %+v, %v; want COMPLETED", got2, err)
+	}
+
+	var storedSessionID string
+	if err := s.pool.QueryRow(ctx, `SELECT session_id FROM interactions WHERE atespace = 'default' AND agent_name = 'bot' AND id = 'ix-1'`).Scan(&storedSessionID); err != nil {
+		t.Fatalf("querying session_id: %v", err)
+	}
+	if storedSessionID != "ix-1" {
+		t.Fatalf("session_id after update = %q, want ix-1 preserved", storedSessionID)
 	}
 }

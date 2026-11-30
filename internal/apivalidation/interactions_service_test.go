@@ -37,6 +37,10 @@ func TestValidateInteractionRequests(t *testing.T) {
 			errs: apivalidation.Validate_CreateInteractionRequest(ctx, op, nil, &v1alpha1.CreateInteractionRequest{Agent: "review-bot"}, nil),
 		},
 		{
+			name: "create with previous_interaction_id",
+			errs: apivalidation.Validate_CreateInteractionRequest(ctx, op, nil, &v1alpha1.CreateInteractionRequest{Agent: "review-bot", PreviousInteractionId: "ix-1"}, nil),
+		},
+		{
 			name: "create missing agent",
 			errs: apivalidation.Validate_CreateInteractionRequest(ctx, op, nil, &v1alpha1.CreateInteractionRequest{}, nil),
 			want: field.ErrorList{field.Required(field.NewPath("agent"), "")},

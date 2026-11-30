@@ -234,6 +234,8 @@ type Interaction struct {
 	// spec.model.model.
 	Model  string            `protobuf:"bytes,4,opt,name=model,proto3" json:"model,omitempty"`
 	Status InteractionStatus `protobuf:"varint,5,opt,name=status,proto3,enum=ax.v1alpha1.InteractionStatus" json:"status,omitempty"`
+	// ID of the prior interaction this one continues, if any.
+	PreviousInteractionId string `protobuf:"bytes,6,opt,name=previous_interaction_id,json=previousInteractionId,proto3" json:"previous_interaction_id,omitempty"`
 	// Steps of the interaction, in order. GetInteraction returns the request's
 	// inputs followed by the steps the agent produced; CreateInteraction and
 	// StreamInteraction return only the steps the agent produced.
@@ -313,6 +315,13 @@ func (x *Interaction) GetStatus() InteractionStatus {
 		return x.Status
 	}
 	return InteractionStatus_INTERACTION_STATUS_UNSPECIFIED
+}
+
+func (x *Interaction) GetPreviousInteractionId() string {
+	if x != nil {
+		return x.PreviousInteractionId
+	}
+	return ""
 }
 
 func (x *Interaction) GetSteps() []*Step {
@@ -1985,9 +1994,13 @@ type CreateInteractionRequest struct {
 	// +k8s:required
 	Agent string `protobuf:"bytes,2,opt,name=agent,proto3" json:"agent,omitempty"`
 	// Input for the agent: user_input steps, and to answer an interaction that
-	// requires action, the conversation so far followed by a function_result
-	// step for each of its function_call steps.
+	// requires action, a function_result step for each of its function_call
+	// steps (with previous_interaction_id set, or preceded by the conversation so
+	// far).
 	Inputs []*Step `protobuf:"bytes,3,rep,name=inputs,proto3" json:"inputs,omitempty"`
+	// ID of a prior interaction with the same agent to continue. When set, the
+	// server replays the prior interaction chain before inputs.
+	PreviousInteractionId string `protobuf:"bytes,5,opt,name=previous_interaction_id,json=previousInteractionId,proto3" json:"previous_interaction_id,omitempty"`
 	// Model to use instead of the agent's spec.model.model, with the same
 	// provider and secret key, for example "gemini-3.8-pro".
 	Model            string            `protobuf:"bytes,6,opt,name=model,proto3" json:"model,omitempty"`
@@ -2055,6 +2068,13 @@ func (x *CreateInteractionRequest) GetInputs() []*Step {
 		return x.Inputs
 	}
 	return nil
+}
+
+func (x *CreateInteractionRequest) GetPreviousInteractionId() string {
+	if x != nil {
+		return x.PreviousInteractionId
+	}
+	return ""
 }
 
 func (x *CreateInteractionRequest) GetModel() string {
@@ -2274,13 +2294,14 @@ var File_pkg_apis_v1alpha1_interactions_service_proto protoreflect.FileDescripto
 
 const file_pkg_apis_v1alpha1_interactions_service_proto_rawDesc = "" +
 	"\n" +
-	",pkg/apis/v1alpha1/interactions_service.proto\x12\vax.v1alpha1\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xdd\x03\n" +
+	",pkg/apis/v1alpha1/interactions_service.proto\x12\vax.v1alpha1\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xf6\x03\n" +
 	"\vInteraction\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1a\n" +
 	"\batespace\x18\x02 \x01(\tR\batespace\x12\x14\n" +
 	"\x05agent\x18\x03 \x01(\tR\x05agent\x12\x14\n" +
 	"\x05model\x18\x04 \x01(\tR\x05model\x126\n" +
-	"\x06status\x18\x05 \x01(\x0e2\x1e.ax.v1alpha1.InteractionStatusR\x06status\x12'\n" +
+	"\x06status\x18\x05 \x01(\x0e2\x1e.ax.v1alpha1.InteractionStatusR\x06status\x126\n" +
+	"\x17previous_interaction_id\x18\x06 \x01(\tR\x15previousInteractionId\x12'\n" +
 	"\x05steps\x18\t \x03(\v2\x11.ax.v1alpha1.StepR\x05steps\x123\n" +
 	"\x05error\x18\n" +
 	" \x01(\v2\x1d.ax.v1alpha1.InteractionErrorR\x05error\x12;\n" +
@@ -2288,7 +2309,7 @@ const file_pkg_apis_v1alpha1_interactions_service_proto_rawDesc = "" +
 	"createTime\x12;\n" +
 	"\vupdate_time\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\n" +
 	"updateTime\x12-\n" +
-	"\x12continuation_token\x18\r \x01(\tR\x11continuationTokenJ\x04\b\x06\x10\aJ\x04\b\a\x10\bJ\x04\b\b\x10\tR\x17previous_interaction_idR\x04goalR\x06inputs\"@\n" +
+	"\x12continuation_token\x18\r \x01(\tR\x11continuationTokenJ\x04\b\a\x10\bJ\x04\b\b\x10\tR\x04goalR\x06inputs\"@\n" +
 	"\x10InteractionError\x12\x12\n" +
 	"\x04code\x18\x01 \x01(\tR\x04code\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\"\xa8\x06\n" +
@@ -2397,11 +2418,12 @@ const file_pkg_apis_v1alpha1_interactions_service_proto_rawDesc = "" +
 	"\vinteraction\x18\x01 \x01(\v2\x18.ax.v1alpha1.InteractionR\vinteraction\"A\n" +
 	"\n" +
 	"ErrorEvent\x123\n" +
-	"\x05error\x18\x01 \x01(\v2\x1d.ax.v1alpha1.InteractionErrorR\x05error\"\xc3\x03\n" +
+	"\x05error\x18\x01 \x01(\v2\x1d.ax.v1alpha1.InteractionErrorR\x05error\"\xdc\x03\n" +
 	"\x18CreateInteractionRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x14\n" +
 	"\x05agent\x18\x02 \x01(\tR\x05agent\x12)\n" +
-	"\x06inputs\x18\x03 \x03(\v2\x11.ax.v1alpha1.StepR\x06inputs\x12\x14\n" +
+	"\x06inputs\x18\x03 \x03(\v2\x11.ax.v1alpha1.StepR\x06inputs\x126\n" +
+	"\x17previous_interaction_id\x18\x05 \x01(\tR\x15previousInteractionId\x12\x14\n" +
 	"\x05model\x18\x06 \x01(\tR\x05model\x12J\n" +
 	"\x11generation_config\x18\a \x01(\v2\x1d.ax.v1alpha1.GenerationConfigR\x10generationConfig\x12-\n" +
 	"\x12system_instruction\x18\b \x01(\tR\x11systemInstruction\x12'\n" +
@@ -2409,8 +2431,8 @@ const file_pkg_apis_v1alpha1_interactions_service_proto_rawDesc = "" +
 	"\n" +
 	"background\x18\v \x01(\bR\n" +
 	"background\x12-\n" +
-	"\x12continuation_token\x18\f \x01(\tR\x11continuationTokenJ\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\n" +
-	"\x10\vR\x04goalR\x17previous_interaction_idR\x10require_approval\"[\n" +
+	"\x12continuation_token\x18\f \x01(\tR\x11continuationTokenJ\x04\b\x04\x10\x05J\x04\b\n" +
+	"\x10\vR\x04goalR\x10require_approval\"[\n" +
 	"\x18StreamInteractionRequest\x12?\n" +
 	"\arequest\x18\x01 \x01(\v2%.ax.v1alpha1.CreateInteractionRequestR\arequest\"Y\n" +
 	"\x15GetInteractionRequest\x12\x1a\n" +

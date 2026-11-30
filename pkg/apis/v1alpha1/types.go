@@ -360,6 +360,9 @@ const (
 	// RunnerTaskPath takes a Task as YAML, followed by its bound Workspace as a
 	// second YAML document when it binds one, and runs the task.
 	RunnerTaskPath = "/runner/v1alpha1/task"
+	// RunnerOutputPath reports the exit status and captured output of the
+	// task's command as JSON.
+	RunnerOutputPath = "/runner/v1alpha1/output"
 )
 
 // WorkspacePath returns the task command's working directory: the bound

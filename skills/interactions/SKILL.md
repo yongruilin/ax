@@ -18,25 +18,36 @@ serves it next to `AX` on the same gRPC port (`cmd/ax-server/main.go`).
 
 ## The default agent
 
-`internal/defaultagent.Server` runs each interaction as one model turn on
-the Gemini Interactions API (`POST /v1beta/interactions`):
-- **Stateless upstream:** it always sends `store=false` and passes `inputs`
-  as the `input` steps. It never sends `background`; it runs background
-  interactions in a goroutine itself.
+`internal/defaultagent.Server` runs each interaction on the Gemini Interactions
+API (`POST /v1beta/interactions`):
+- **Stateless upstream:** it always sends `store=false` and passes the replayed
+  history (when `previous_interaction_id` is set) plus `inputs` as the `input`
+  steps. It never sends `background`; it runs background interactions in a
+  goroutine itself.
 - **Codec:** `codec.go` maps the protos to the API's JSON. A oneof named
   `type` becomes a `"type"` key, and the set message's fields are flattened
   next to it. Enums lose their prefix and are lowercased. Bytes are base64.
   Step and content types that AX does not serve are dropped from responses.
 - **Agent:** an `AgentResolver` supplies the model, API key, system
-  instruction and generation config. `StoreResolver` reads an `Agent`
-  resource:
+  instruction, generation config, workspace, and gateway. `StoreResolver` reads
+  an `Agent` resource:
   - `spec.model.parameters` are converted to snake_case and used as the
     base `generation_config`. A `systemInstruction` entry is the agent's
     system instruction.
   - The API key comes from the `spec.model.secretKey` Secret in the
     atespace.
-- **Memory only:** interactions are kept in memory and are lost on restart.
-  Steps are not streamed; they arrive in `interaction_completed`.
+- **Persistent storage:** interactions are persisted in `store.Store`
+  (PostgreSQL in `ax-server`, in-memory by default in tests) with
+  `inputs + producedSteps`, so `GetInteraction`, `CancelInteraction`, and
+  `previous_interaction_id` chain replay survive `ax-server` restarts. Steps are
+  not streamed; they arrive in `interaction_completed`.
+- **Sandbox orchestration:** when the resolved Agent sets `spec.workspace` and a
+  `SandboxRunner` is configured, the default agent automatically injects the
+  server-side `run_in_sandbox` tool. Each `run_in_sandbox` call creates and
+  resumes an isolated AX `Task` (with `spec.session_id` set to the root
+  interaction's ID, bound to the Agent's workspace and gateway, with zero LLM
+  secrets), waits for command output via `GET /runner/v1alpha1/output`, suspends
+  the task, and feeds the result back to the model in a multi-turn loop.
 
 Reference: <https://aistudio.google.com/api-reference/interactions-api>.
 The page is too long for WebFetch, which truncates it before the `Step` and
@@ -47,16 +58,18 @@ event schemas. Download it with curl and strip the HTML instead.
 | Area | Supported |
 |---|---|
 | RPCs | `CreateInteraction` (with `background`), `StreamInteraction`, `GetInteraction`, `CancelInteraction` |
+| History | `previous_interaction_id` (server-side history persisted in `store.Store`, replayed on continuation) |
 | Statuses | all seven: in_progress, requires_action, completed, failed, cancelled, incomplete, requires_continuation (with `continuation_token`) |
 | Steps | `user_input`, `model_output`, `thought`, `function_call`, `function_result`, `mcp_server_tool_call`, `mcp_server_tool_result` |
 | Content | `text`, with `url_citation`, `file_citation` and `place_citation` annotations |
-| Tools | `function` declarations only |
+| Tools | `function` declarations (client tools, plus server-side `run_in_sandbox` when `agent.spec.workspace != nil`) |
 | Generation config | `temperature`, `top_p`, `seed`, `stop_sequences`, `max_output_tokens`, `thinking_level`, `thinking_summaries` |
 | Stream events | `interaction.created`, `interaction.completed`, `error`, each with the fields of its `InteractionSseEvent` type |
 
 Human in the loop works as in the Interactions API. A call to a client tool
 is a `function_call` step, and the interaction stops with status
 `REQUIRES_ACTION`. The client answers in a new interaction with
+`previous_interaction_id` set (or by resending the conversation so far) and
 `function_result` steps matched by `call_id`. There are no custom approval
 types.
 
@@ -73,8 +86,6 @@ AX additions that are not in the Interactions API:
 
 ## 2. What InteractionsService does not support today
 
-- **Server-side history**: `previous_interaction_id` is reserved. Clients
-  resend the conversation so far in `inputs`.
 - **Storage controls**: there is no `store=false` and no `DeleteInteraction`.
   Every interaction is stored.
 - **Built-in tool steps**: these 14 steps are reserved in `Step`:

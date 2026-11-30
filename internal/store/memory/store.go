@@ -35,14 +35,21 @@ func clone[T proto.Message](m T) T {
 	return proto.Clone(m).(T)
 }
 
+type interactionKey struct {
+	atespace string
+	agent    string
+	id       string
+}
+
 // MemoryStore is an in-memory implementation of store.Store for testing and single-node setups.
 type MemoryStore struct {
-	mu         sync.RWMutex
-	tasks      map[string]*v1alpha1.Task
-	models     map[string]*v1alpha1.Model
-	workspaces map[string]*v1alpha1.Workspace
-	gateways   map[string]*v1alpha1.Gateway
-	agents     map[string]*v1alpha1.Agent
+	mu           sync.RWMutex
+	tasks        map[string]*v1alpha1.Task
+	models       map[string]*v1alpha1.Model
+	workspaces   map[string]*v1alpha1.Workspace
+	gateways     map[string]*v1alpha1.Gateway
+	agents       map[string]*v1alpha1.Agent
+	interactions map[interactionKey]*v1alpha1.Interaction
 }
 
 var _ store.Store = (*MemoryStore)(nil)
@@ -50,11 +57,12 @@ var _ store.Store = (*MemoryStore)(nil)
 // NewStore creates a new in-memory Store.
 func NewStore() *MemoryStore {
 	return &MemoryStore{
-		tasks:      make(map[string]*v1alpha1.Task),
-		models:     make(map[string]*v1alpha1.Model),
-		workspaces: make(map[string]*v1alpha1.Workspace),
-		gateways:   make(map[string]*v1alpha1.Gateway),
-		agents:     make(map[string]*v1alpha1.Agent),
+		tasks:        make(map[string]*v1alpha1.Task),
+		models:       make(map[string]*v1alpha1.Model),
+		workspaces:   make(map[string]*v1alpha1.Workspace),
+		gateways:     make(map[string]*v1alpha1.Gateway),
+		agents:       make(map[string]*v1alpha1.Agent),
+		interactions: make(map[interactionKey]*v1alpha1.Interaction),
 	}
 }
 
@@ -134,15 +142,19 @@ func (s *MemoryStore) GetTask(ctx context.Context, atespace, name string) (*v1al
 	return clone(t), nil
 }
 
-func (s *MemoryStore) ListTasks(ctx context.Context, atespace string, limit, offset int64) ([]*v1alpha1.Task, error) {
+func (s *MemoryStore) ListTasks(ctx context.Context, atespace, sessionID string, limit, offset int64) ([]*v1alpha1.Task, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	var result []*v1alpha1.Task
 	for _, t := range s.tasks {
-		if atespace == "" || atespace == "*" || t.Metadata.Atespace == atespace {
-			result = append(result, clone(t))
+		if atespace != "" && atespace != "*" && t.Metadata.Atespace != atespace {
+			continue
 		}
+		if sessionID != "" && t.GetSpec().GetSessionId() != sessionID {
+			continue
+		}
+		result = append(result, clone(t))
 	}
 	sortByKey(result)
 	return paginate(result, limit, offset), nil
@@ -414,6 +426,42 @@ func (s *MemoryStore) DeleteAgent(ctx context.Context, atespace, name string) er
 
 	delete(s.agents, taskKey(atespace, name))
 	return nil
+}
+
+func (s *MemoryStore) SaveInteraction(ctx context.Context, sessionID string, ix *v1alpha1.Interaction) error {
+	if ix == nil {
+		return errors.New("interaction is required")
+	}
+	if ix.GetAgent() == "" {
+		return errors.New("interaction agent is required")
+	}
+	if ix.GetId() == "" {
+		return errors.New("interaction id is required")
+	}
+	cp := clone(ix)
+	if cp.Atespace == "" {
+		cp.Atespace = "default"
+	}
+	key := interactionKey{atespace: cp.Atespace, agent: cp.Agent, id: cp.Id}
+
+	s.mu.Lock()
+	s.interactions[key] = cp
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *MemoryStore) GetInteraction(ctx context.Context, atespace, agent, id string) (*v1alpha1.Interaction, error) {
+	if atespace == "" {
+		atespace = "default"
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	ix, ok := s.interactions[interactionKey{atespace: atespace, agent: agent, id: id}]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	return clone(ix), nil
 }
 
 func (s *MemoryStore) Close() error {

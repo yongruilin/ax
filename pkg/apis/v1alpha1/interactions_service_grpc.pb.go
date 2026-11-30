@@ -51,9 +51,10 @@ const (
 // Human in the loop works as in the Interactions API: a call to a client tool
 // (one of the request's tools) is a function_call step, and the interaction
 // stops with status INTERACTION_STATUS_REQUIRES_ACTION. The client runs the
-// tool and answers in the inputs of a new interaction: the conversation so far,
-// followed by a function_result step for each function_call step, matched by
-// call_id.
+// tool and answers in the inputs of a new interaction with
+// previous_interaction_id set to the prior interaction's id (or resends the
+// conversation so far), followed by a function_result step for each
+// function_call step, matched by call_id.
 //
 // TODO: allow input steering: sending input to an interaction in progress to
 // change its course without waiting for it to stop.
@@ -141,9 +142,10 @@ func (c *interactionsServiceClient) CancelInteraction(ctx context.Context, in *C
 // Human in the loop works as in the Interactions API: a call to a client tool
 // (one of the request's tools) is a function_call step, and the interaction
 // stops with status INTERACTION_STATUS_REQUIRES_ACTION. The client runs the
-// tool and answers in the inputs of a new interaction: the conversation so far,
-// followed by a function_result step for each function_call step, matched by
-// call_id.
+// tool and answers in the inputs of a new interaction with
+// previous_interaction_id set to the prior interaction's id (or resends the
+// conversation so far), followed by a function_result step for each
+// function_call step, matched by call_id.
 //
 // TODO: allow input steering: sending input to an interaction in progress to
 // change its course without waiting for it to stop.

@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/google/ax/internal/lock"
@@ -238,13 +239,51 @@ func (s *Store) GetTask(ctx context.Context, atespace, name string) (*v1alpha1.T
 	return &task, nil
 }
 
-// ListTasks lists tasks ordered by most recently created first. A limit <= 0
-// defaults to 50.
-func (s *Store) ListTasks(ctx context.Context, atespace string, limit, offset int64) ([]*v1alpha1.Task, error) {
+// ListTasks lists tasks ordered by most recently created first. When sessionID
+// is non-empty, only tasks with spec.session_id == sessionID are returned. A
+// limit <= 0 defaults to 50.
+func (s *Store) ListTasks(ctx context.Context, atespace, sessionID string, limit, offset int64) ([]*v1alpha1.Task, error) {
 	if limit <= 0 {
 		limit = defaultPageLimit
 	}
-	return list(ctx, s, tasksTable, atespace, limit, offset, func() *v1alpha1.Task { return &v1alpha1.Task{} })
+	if sessionID == "" {
+		return list(ctx, s, tasksTable, atespace, limit, offset, func() *v1alpha1.Task { return &v1alpha1.Task{} })
+	}
+	query := `SELECT data FROM tasks`
+	var conds []string
+	var args []any
+	if atespace != "" && atespace != "*" {
+		args = append(args, atespace)
+		conds = append(conds, fmt.Sprintf(`atespace = $%d`, len(args)))
+	}
+	args = append(args, sessionID)
+	conds = append(conds, fmt.Sprintf(`data->'spec'->>'sessionId' = $%d`, len(args)))
+	query += ` WHERE ` + strings.Join(conds, ` AND `)
+	query += ` ORDER BY saved_at DESC, atespace, name`
+	args = append(args, limit)
+	query += fmt.Sprintf(` LIMIT $%d`, len(args))
+	if offset > 0 {
+		args = append(args, offset)
+		query += fmt.Sprintf(` OFFSET $%d`, len(args))
+	}
+	rows, err := s.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("listing %s: %w", tasksTable, err)
+	}
+	datas, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
+	if err != nil {
+		return nil, fmt.Errorf("listing %s: %w", tasksTable, err)
+	}
+	out := make([]*v1alpha1.Task, 0, len(datas))
+	for _, data := range datas {
+		m := &v1alpha1.Task{}
+		if err := unmarshalOpts.Unmarshal(data, m); err != nil {
+			slog.Warn("skipping unreadable record", "table", tasksTable, "error", err)
+			continue
+		}
+		out = append(out, m)
+	}
+	return out, nil
 }
 
 // UpdateTaskStatus replaces only the status of a task. It does not change the
@@ -482,4 +521,59 @@ func (s *Store) DeleteModel(ctx context.Context, atespace, name string) error {
 		return store.ErrNotFound
 	}
 	return nil
+}
+
+// --- Interactions ---
+
+// SaveInteraction stores or updates an interaction. Updates preserve the
+// original saved_at, previous_interaction_id, and session_id columns and
+// replace the protojson payload in data.
+func (s *Store) SaveInteraction(ctx context.Context, sessionID string, ix *v1alpha1.Interaction) error {
+	if ix == nil {
+		return errors.New("interaction is required")
+	}
+	if ix.GetAgent() == "" {
+		return errors.New("interaction agent is required")
+	}
+	if ix.GetId() == "" {
+		return errors.New("interaction id is required")
+	}
+	cp := proto.Clone(ix).(*v1alpha1.Interaction)
+	cp.Atespace = defaultAtespace(cp.Atespace)
+	if sessionID == "" {
+		sessionID = cp.Id
+	}
+	data, err := protojson.Marshal(cp)
+	if err != nil {
+		return fmt.Errorf("marshaling interaction: %w", err)
+	}
+	_, err = s.pool.Exec(ctx, `
+		INSERT INTO interactions (atespace, agent_name, id, previous_interaction_id, session_id, data, saved_at)
+		VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())
+		ON CONFLICT (atespace, agent_name, id) DO UPDATE
+		SET data = EXCLUDED.data`,
+		cp.Atespace, cp.Agent, cp.Id, cp.PreviousInteractionId, sessionID, string(data))
+	if err != nil {
+		return fmt.Errorf("saving interaction: %w", err)
+	}
+	return nil
+}
+
+// GetInteraction retrieves an interaction by atespace, agent name, and ID.
+func (s *Store) GetInteraction(ctx context.Context, atespace, agent, id string) (*v1alpha1.Interaction, error) {
+	var data []byte
+	err := s.pool.QueryRow(ctx,
+		`SELECT data FROM interactions WHERE atespace = $1 AND agent_name = $2 AND id = $3`,
+		defaultAtespace(atespace), agent, id).Scan(&data)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("getting interaction: %w", err)
+	}
+	var ix v1alpha1.Interaction
+	if err := unmarshalOpts.Unmarshal(data, &ix); err != nil {
+		return nil, fmt.Errorf("unmarshaling interaction: %w", err)
+	}
+	return &ix, nil
 }

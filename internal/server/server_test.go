@@ -1736,3 +1736,50 @@ func TestServer_AgentCRUD(t *testing.T) {
 		t.Fatalf("DeleteAgent again: got %v, want NotFound", err)
 	}
 }
+
+func TestServer_ListTasksBySession(t *testing.T) {
+	st := memory.NewStore()
+	srv := server.NewServer(st, newTestTaskManager(substratetest.NewServer(t)))
+	ctx := t.Context()
+
+	for _, tc := range []struct {
+		name      string
+		sessionID string
+	}{
+		{"a", "sess-1"},
+		{"b", "sess-2"},
+		{"c", "sess-1"},
+		{"d", "sess-1"},
+	} {
+		if err := st.SaveTask(ctx, &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Atespace: "default", Name: tc.name},
+			Spec:     &v1alpha1.TaskSpec{SessionId: tc.sessionID},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	page1, err := srv.ListTasks(ctx, &v1alpha1.ListTasksRequest{Atespace: "default", SessionId: "sess-1", PageSize: 2})
+	if err != nil {
+		t.Fatalf("ListTasks page 1: %v", err)
+	}
+	if !slices.Equal(resourceNames(page1.GetTasks()), []string{"a", "c"}) || page1.GetNextPageToken() == "" {
+		t.Fatalf("page 1 = (%v, %q), want [a c] with token", resourceNames(page1.GetTasks()), page1.GetNextPageToken())
+	}
+
+	// Reusing a session-scoped page token for another session or unfiltered list fails.
+	if _, err := srv.ListTasks(ctx, &v1alpha1.ListTasksRequest{Atespace: "default", SessionId: "sess-2", PageToken: page1.GetNextPageToken()}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("ListTasks with mismatched session page token = %v, want InvalidArgument", err)
+	}
+	if _, err := srv.ListTasks(ctx, &v1alpha1.ListTasksRequest{Atespace: "default", PageToken: page1.GetNextPageToken()}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("ListTasks without session for session page token = %v, want InvalidArgument", err)
+	}
+
+	page2, err := srv.ListTasks(ctx, &v1alpha1.ListTasksRequest{Atespace: "default", SessionId: "sess-1", PageSize: 2, PageToken: page1.GetNextPageToken()})
+	if err != nil {
+		t.Fatalf("ListTasks page 2: %v", err)
+	}
+	if !slices.Equal(resourceNames(page2.GetTasks()), []string{"d"}) || page2.GetNextPageToken() != "" {
+		t.Fatalf("page 2 = (%v, %q), want [d] and empty token", resourceNames(page2.GetTasks()), page2.GetNextPageToken())
+	}
+}

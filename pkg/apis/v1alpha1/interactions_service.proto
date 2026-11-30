@@ -29,9 +29,10 @@ option go_package = "github.com/google/ax/pkg/apis/v1alpha1";
 // Human in the loop works as in the Interactions API: a call to a client tool
 // (one of the request's tools) is a function_call step, and the interaction
 // stops with status INTERACTION_STATUS_REQUIRES_ACTION. The client runs the
-// tool and answers in the inputs of a new interaction: the conversation so far,
-// followed by a function_result step for each function_call step, matched by
-// call_id.
+// tool and answers in the inputs of a new interaction with
+// previous_interaction_id set to the prior interaction's id (or resends the
+// conversation so far), followed by a function_result step for each
+// function_call step, matched by call_id.
 //
 // TODO: allow input steering: sending input to an interaction in progress to
 // change its course without waiting for it to stop.
@@ -55,8 +56,8 @@ service InteractionsService {
 
 // Interaction is one exchange with an agent.
 message Interaction {
-  reserved 6, 7, 8;
-  reserved "previous_interaction_id", "goal", "inputs";
+  reserved 7, 8;
+  reserved "goal", "inputs";
 
   // Server-assigned ID, unique within the agent.
   string id = 1;
@@ -68,6 +69,8 @@ message Interaction {
   // spec.model.model.
   string model = 4;
   InteractionStatus status = 5;
+  // ID of the prior interaction this one continues, if any.
+  string previous_interaction_id = 6;
   // Steps of the interaction, in order. GetInteraction returns the request's
   // inputs followed by the steps the agent produced; CreateInteraction and
   // StreamInteraction return only the steps the agent produced.
@@ -342,8 +345,8 @@ message ErrorEvent {
 // --- RPC Request & Response Messages ---
 
 message CreateInteractionRequest {
-  reserved 4, 5, 10;
-  reserved "goal", "previous_interaction_id", "require_approval";
+  reserved 4, 10;
+  reserved "goal", "require_approval";
 
   // Atespace to run the interaction in.
   string atespace = 1;
@@ -351,9 +354,13 @@ message CreateInteractionRequest {
   // +k8s:required
   string agent = 2;
   // Input for the agent: user_input steps, and to answer an interaction that
-  // requires action, the conversation so far followed by a function_result
-  // step for each of its function_call steps.
+  // requires action, a function_result step for each of its function_call
+  // steps (with previous_interaction_id set, or preceded by the conversation so
+  // far).
   repeated Step inputs = 3;
+  // ID of a prior interaction with the same agent to continue. When set, the
+  // server replays the prior interaction chain before inputs.
+  string previous_interaction_id = 5;
   // Model to use instead of the agent's spec.model.model, with the same
   // provider and secret key, for example "gemini-3.8-pro".
   string model = 6;

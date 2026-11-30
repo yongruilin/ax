@@ -13,6 +13,8 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS tasks_saved_at_idx ON tasks (saved_at DESC, atespace, name);
 CREATE INDEX IF NOT EXISTS tasks_atespace_saved_at_idx ON tasks (atespace, saved_at DESC, name);
+CREATE INDEX IF NOT EXISTS tasks_session_id_idx
+    ON tasks (atespace, (data->'spec'->>'sessionId'), saved_at DESC, name);
 
 CREATE TABLE IF NOT EXISTS workspaces (
     atespace text        NOT NULL,
@@ -49,6 +51,19 @@ CREATE TABLE IF NOT EXISTS agents (
     PRIMARY KEY (atespace, name)
 );
 CREATE INDEX IF NOT EXISTS agents_atespace_saved_at_idx ON agents (atespace, saved_at DESC, name);
+
+CREATE TABLE IF NOT EXISTS interactions (
+    atespace                text        NOT NULL,
+    agent_name              text        NOT NULL,
+    id                      text        NOT NULL,
+    previous_interaction_id text        NOT NULL DEFAULT '',
+    session_id              text        NOT NULL,
+    data                    jsonb       NOT NULL,
+    saved_at                timestamptz NOT NULL,
+    PRIMARY KEY (atespace, agent_name, id)
+);
+CREATE INDEX IF NOT EXISTS interactions_session_idx
+    ON interactions (atespace, agent_name, session_id, saved_at ASC);
 
 -- Leases backing the distributed Locker. Multiple shared ('S') leases may
 -- coexist for the same key, whereas an exclusive ('X') lease requires no other

@@ -66,7 +66,7 @@ func TestListPagination(t *testing.T) {
 	if err != nil || !slices.Equal(wsNames(allWS), []string{"ws-a", "ws-b", "ws-c"}) {
 		t.Fatalf("ListWorkspaces(limit=0, offset=-5) = %v, %v; want [ws-a ws-b ws-c]", wsNames(allWS), err)
 	}
-	allTasks, err := s.ListTasks(ctx, "default", 0, -1)
+	allTasks, err := s.ListTasks(ctx, "default", "", 0, -1)
 	if err != nil || !slices.Equal(taskNames(allTasks), []string{"task-a", "task-b", "task-c"}) {
 		t.Fatalf("ListTasks(limit=0, offset=-1) = %v, %v; want [task-a task-b task-c]", taskNames(allTasks), err)
 	}
@@ -81,7 +81,7 @@ func TestListPagination(t *testing.T) {
 	if err != nil || !slices.Equal(wsNames(maxWS), []string{"ws-b", "ws-c"}) {
 		t.Fatalf("ListWorkspaces(limit=MaxInt64, offset=1) = %v, %v; want [ws-b ws-c]", wsNames(maxWS), err)
 	}
-	maxTasks, err := s.ListTasks(ctx, "default", math.MaxInt64, 1)
+	maxTasks, err := s.ListTasks(ctx, "default", "", math.MaxInt64, 1)
 	if err != nil || !slices.Equal(taskNames(maxTasks), []string{"task-b", "task-c"}) {
 		t.Fatalf("ListTasks(limit=MaxInt64, offset=1) = %v, %v; want [task-b task-c]", taskNames(maxTasks), err)
 	}
@@ -195,5 +195,92 @@ func TestAgentCRUD(t *testing.T) {
 	}
 	if _, err := s.GetAgent(ctx, "default", "a"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("GetAgent after delete = %v, want ErrNotFound", err)
+	}
+}
+
+func TestListTasksBySession(t *testing.T) {
+	ctx := t.Context()
+	s := memory.NewStore()
+	for _, tc := range []struct {
+		atespace  string
+		name      string
+		sessionID string
+	}{
+		{"default", "t1", "sess-a"},
+		{"default", "t2", "sess-b"},
+		{"default", "t3", "sess-a"},
+		{"other", "t4", "sess-a"},
+	} {
+		if err := s.SaveTask(ctx, &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Atespace: tc.atespace, Name: tc.name},
+			Spec:     &v1alpha1.TaskSpec{SessionId: tc.sessionID},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	names := func(items []*v1alpha1.Task) []string {
+		var out []string
+		for _, task := range items {
+			out = append(out, task.GetMetadata().GetAtespace()+"/"+task.GetMetadata().GetName())
+		}
+		return out
+	}
+
+	got, err := s.ListTasks(ctx, "default", "sess-a", 50, 0)
+	if err != nil || !slices.Equal(names(got), []string{"default/t1", "default/t3"}) {
+		t.Fatalf("ListTasks(default, sess-a) = %v, %v; want [default/t1 default/t3]", names(got), err)
+	}
+	page, err := s.ListTasks(ctx, "default", "sess-a", 1, 1)
+	if err != nil || !slices.Equal(names(page), []string{"default/t3"}) {
+		t.Fatalf("ListTasks(default, sess-a, limit=1, offset=1) = %v, %v; want [default/t3]", names(page), err)
+	}
+	all, err := s.ListTasks(ctx, "*", "sess-a", 50, 0)
+	if err != nil || !slices.Equal(names(all), []string{"default/t1", "default/t3", "other/t4"}) {
+		t.Fatalf("ListTasks(*, sess-a) = %v, %v; want [default/t1 default/t3 other/t4]", names(all), err)
+	}
+}
+
+func TestInteractionSaveAndGet(t *testing.T) {
+	ctx := t.Context()
+	s := memory.NewStore()
+
+	if _, err := s.GetInteraction(ctx, "default", "bot", "missing"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetInteraction(missing) = %v, want ErrNotFound", err)
+	}
+
+	ix := &v1alpha1.Interaction{
+		Id:     "ix-1",
+		Agent:  "bot",
+		Status: v1alpha1.InteractionStatus_INTERACTION_STATUS_IN_PROGRESS,
+	}
+	if err := s.SaveInteraction(ctx, "", ix); err != nil {
+		t.Fatalf("SaveInteraction: %v", err)
+	}
+	// Mutating caller's struct must not affect stored record.
+	ix.Status = v1alpha1.InteractionStatus_INTERACTION_STATUS_FAILED
+
+	got, err := s.GetInteraction(ctx, "", "bot", "ix-1")
+	if err != nil {
+		t.Fatalf("GetInteraction: %v", err)
+	}
+	if got.GetAtespace() != "default" || got.GetStatus() != v1alpha1.InteractionStatus_INTERACTION_STATUS_IN_PROGRESS {
+		t.Fatalf("GetInteraction = %+v, want atespace=default status=IN_PROGRESS", got)
+	}
+
+	// Upsert updates stored interaction; other agents/atespaces remain isolated.
+	got.Status = v1alpha1.InteractionStatus_INTERACTION_STATUS_COMPLETED
+	if err := s.SaveInteraction(ctx, "ix-1", got); err != nil {
+		t.Fatalf("SaveInteraction update: %v", err)
+	}
+	got2, err := s.GetInteraction(ctx, "default", "bot", "ix-1")
+	if err != nil || got2.GetStatus() != v1alpha1.InteractionStatus_INTERACTION_STATUS_COMPLETED {
+		t.Fatalf("GetInteraction after update = %+v, %v; want COMPLETED", got2, err)
+	}
+	if _, err := s.GetInteraction(ctx, "default", "other-bot", "ix-1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetInteraction(other-bot) = %v, want ErrNotFound", err)
+	}
+	if _, err := s.GetInteraction(ctx, "other", "bot", "ix-1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetInteraction(other atespace) = %v, want ErrNotFound", err)
 	}
 }

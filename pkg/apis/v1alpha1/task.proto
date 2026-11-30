@@ -145,6 +145,9 @@ message ListTasksRequest {
   // Page token from a previous ListTasks response. Leave empty for the first
   // page.
   string page_token = 3;
+  // Optional session_id filter. When set, only tasks whose spec.session_id
+  // matches this value are returned.
+  string session_id = 4;
 }
 
 message ListTasksResponse {

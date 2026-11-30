@@ -333,6 +333,7 @@ func Validate_CreateInteractionRequest(
 	}
 
 	// field v1alpha1.CreateInteractionRequest.Inputs has no validation
+	// field v1alpha1.CreateInteractionRequest.PreviousInteractionId has no validation
 	// field v1alpha1.CreateInteractionRequest.Model has no validation
 	// field v1alpha1.CreateInteractionRequest.GenerationConfig has no validation
 	// field v1alpha1.CreateInteractionRequest.SystemInstruction has no validation

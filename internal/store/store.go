@@ -31,7 +31,7 @@ var (
 type Store interface {
 	SaveTask(ctx context.Context, task *v1alpha1.Task) error
 	GetTask(ctx context.Context, atespace, name string) (*v1alpha1.Task, error)
-	ListTasks(ctx context.Context, atespace string, limit, offset int64) ([]*v1alpha1.Task, error)
+	ListTasks(ctx context.Context, atespace, sessionID string, limit, offset int64) ([]*v1alpha1.Task, error)
 	UpdateTaskStatus(ctx context.Context, atespace, name string, status *v1alpha1.TaskStatus) error
 	DeleteTask(ctx context.Context, atespace, name string) error
 
@@ -56,6 +56,9 @@ type Store interface {
 	GetAgent(ctx context.Context, atespace, name string) (*v1alpha1.Agent, error)
 	ListAgents(ctx context.Context, atespace string) ([]*v1alpha1.Agent, error)
 	DeleteAgent(ctx context.Context, atespace, name string) error
+
+	SaveInteraction(ctx context.Context, sessionID string, ix *v1alpha1.Interaction) error
+	GetInteraction(ctx context.Context, atespace, agent, id string) (*v1alpha1.Interaction, error)
 
 	Close() error
 }

@@ -143,16 +143,17 @@ func (s *Server) GetTask(ctx context.Context, req *v1alpha1.GetTaskRequest) (*v1
 
 func (s *Server) ListTasks(ctx context.Context, req *v1alpha1.ListTasksRequest) (*v1alpha1.ListTasksResponse, error) {
 	atespace := req.GetAtespace()
-	offset, size, err := pageStart(atespace, req.GetPageSize(), req.GetPageToken())
+	sessionID := req.GetSessionId()
+	offset, size, err := pageStartForSession(atespace, sessionID, req.GetPageSize(), req.GetPageToken())
 	if err != nil {
 		return nil, err
 	}
 	// One task more than the page shows whether another page follows.
-	tasks, err := s.listTasks(ctx, atespace, size+1, offset)
+	tasks, err := s.listTasks(ctx, atespace, sessionID, size+1, offset)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "listing tasks: %v", err)
 	}
-	tasks, next := pageOf(tasks, atespace, offset, size)
+	tasks, next := pageOfForSession(tasks, atespace, sessionID, offset, size)
 	return &v1alpha1.ListTasksResponse{Tasks: tasks, NextPageToken: next}, nil
 }
 
@@ -448,8 +449,8 @@ func (s *Server) getTask(ctx context.Context, atespace, name string) (*v1alpha1.
 
 // listTasks returns a page of tasks with their Substrate-owned status filled
 // in, using one ListActors call per atespace.
-func (s *Server) listTasks(ctx context.Context, atespace string, limit, offset int64) ([]*v1alpha1.Task, error) {
-	tasks, err := s.store.ListTasks(ctx, atespace, limit, offset)
+func (s *Server) listTasks(ctx context.Context, atespace, sessionID string, limit, offset int64) ([]*v1alpha1.Task, error) {
+	tasks, err := s.store.ListTasks(ctx, atespace, sessionID, limit, offset)
 	if err != nil {
 		return tasks, err
 	}
@@ -803,14 +804,19 @@ const (
 )
 
 type pageToken struct {
-	Atespace string `json:"atespace"`
-	Offset   int64  `json:"offset"`
+	Atespace  string `json:"atespace"`
+	SessionID string `json:"sessionId,omitempty"`
+	Offset    int64  `json:"offset"`
 }
 
 // pageStart returns the offset and size of the page a List request asks for.
 // An unset page size is defaultPageSize, and one above maxPageSize is coerced
 // down to it.
 func pageStart(atespace string, pageSize int32, token string) (offset, size int64, err error) {
+	return pageStartForSession(atespace, "", pageSize, token)
+}
+
+func pageStartForSession(atespace, sessionID string, pageSize int32, token string) (offset, size int64, err error) {
 	if pageSize < 0 {
 		return 0, 0, status.Error(codes.InvalidArgument, "page_size must not be negative")
 	}
@@ -823,7 +829,7 @@ func pageStart(atespace string, pageSize int32, token string) (offset, size int6
 	}
 	var t pageToken
 	err = json.NewDecoder(base64.NewDecoder(base64.RawURLEncoding, strings.NewReader(token))).Decode(&t)
-	if err != nil || t.Atespace != atespace || t.Offset < 0 {
+	if err != nil || t.Atespace != atespace || t.SessionID != sessionID || t.Offset < 0 {
 		return 0, 0, status.Error(codes.InvalidArgument, "invalid page_token")
 	}
 	return t.Offset, size, nil
@@ -832,9 +838,13 @@ func pageStart(atespace string, pageSize int32, token string) (offset, size int6
 // pageOf returns the first size of items, which start at offset, and the token
 // of the page after them if there is one.
 func pageOf[T any](items []T, atespace string, offset, size int64) ([]T, string) {
+	return pageOfForSession(items, atespace, "", offset, size)
+}
+
+func pageOfForSession[T any](items []T, atespace, sessionID string, offset, size int64) ([]T, string) {
 	if int64(len(items)) <= size {
 		return items, ""
 	}
-	data, _ := json.Marshal(pageToken{Atespace: atespace, Offset: offset + size})
+	data, _ := json.Marshal(pageToken{Atespace: atespace, SessionID: sessionID, Offset: offset + size})
 	return items[:size], base64.RawURLEncoding.EncodeToString(data)
 }
