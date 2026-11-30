@@ -618,3 +618,25 @@ func TestRun_CapsLargeCommandOutput(t *testing.T) {
 		t.Fatalf("output = done:%v exitCode:%d len:%d, want done:true exitCode:0 len:%d", got.Done, got.ExitCode, len(got.Output), 64<<10)
 	}
 }
+
+func TestRun_AwaitPushSurfacesCommandStartFailureOnOutputEndpoint(t *testing.T) {
+	h := newPushHarness(t)
+	h.start(t)
+	waitHealthy(t, h.cfg.Port)
+
+	body := fmt.Sprintf(`metadata: {atespace: default, name: missing-bin, uid: u-miss}
+spec:
+  workspace: {name: code, path: %q}
+  commands: [/nonexistent-binary-ax-test]
+`, h.wsPath)
+	if code := pushYAML(t, h.cfg.Port, v1alpha1.RunnerTaskPath, body); code != http.StatusAccepted {
+		t.Fatalf("task push = %d, want 202", code)
+	}
+	if code := waitWorkspaceCheck(t, h.cfg.Port); code != http.StatusInternalServerError {
+		t.Fatalf("workspace check = %d, want 500", code)
+	}
+	got := fetchRunnerOutput(t, h.cfg.Port)
+	if !got.Done || got.ExitCode != -1 || !strings.Contains(got.Output, "/nonexistent-binary-ax-test") {
+		t.Fatalf("output = %+v, want done=true exitCode=-1 mentioning missing binary", got)
+	}
+}

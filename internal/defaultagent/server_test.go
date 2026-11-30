@@ -838,6 +838,37 @@ func TestInteractions_RunInSandboxEdgeCases(t *testing.T) {
 		}
 		waitForStatus(t, s, ix.GetId(), v1alpha1.InteractionStatus_INTERACTION_STATUS_CANCELLED)
 	})
+
+	t.Run("invalid UTF-8 sandbox output sanitized", func(t *testing.T) {
+		sb := &fakeSandbox{fn: func(context.Context, SandboxRequest) (SandboxResult, error) {
+			return SandboxResult{Task: "t-bin", ExitCode: 0, Output: "ok \xff\xfe mid \xe2\x82"}, nil
+		}}
+		var calls atomic.Int32
+		g := &fakeGemini{t: t, respond: func(map[string]any) (int, string) {
+			if calls.Add(1) == 1 {
+				return http.StatusOK, `{"id":"g1","status":"requires_action","steps":[
+				  {"type":"function_call","id":"s1","name":"run_in_sandbox","arguments":{"command":["cat","bin"]}}
+				]}`
+			}
+			return http.StatusOK, `{"id":"g2","status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"Done."}]}]}`
+		}}
+		s := NewServer(agents, WithBaseURL("https://gemini.test"), WithHTTPClient(&http.Client{Transport: g}), WithSandboxRunner(sb))
+		ix, err := s.CreateInteraction(ctx, &v1alpha1.CreateInteractionRequest{Agent: "bot", Inputs: []*v1alpha1.Step{userText("cat bin")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ix.GetStatus() != v1alpha1.InteractionStatus_INTERACTION_STATUS_COMPLETED {
+			t.Fatalf("status = %v, want COMPLETED", ix.GetStatus())
+		}
+		fr := ix.GetSteps()[1].GetFunctionResult()
+		if fr.GetResult() == nil {
+			t.Fatal("function_result.result is nil; invalid UTF-8 was not sanitized")
+		}
+		m := fr.GetResult().GetStructValue().AsMap()
+		if m["task"] != "t-bin" || m["exitCode"] != 0.0 || m["output"] != "ok \uFFFD mid \uFFFD" {
+			t.Fatalf("sanitized result = %#v, want task=t-bin exitCode=0 output=%q", m, "ok \uFFFD mid \uFFFD")
+		}
+	})
 }
 
 func TestInteractions_PlainHTTPBaseURL(t *testing.T) {

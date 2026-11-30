@@ -34,6 +34,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -533,9 +534,9 @@ func (s *Server) executeSandboxCall(ctx context.Context, e *interaction, agent *
 
 func sandboxFunctionResult(callID, name, taskName string, exitCode int, output string, isError bool) *v1alpha1.Step {
 	val, _ := structpb.NewValue(map[string]any{
-		"task":     taskName,
+		"task":     strings.ToValidUTF8(taskName, "\uFFFD"),
 		"exitCode": exitCode,
-		"output":   output,
+		"output":   strings.ToValidUTF8(output, "\uFFFD"),
 	})
 	return &v1alpha1.Step{
 		Type: &v1alpha1.Step_FunctionResult{

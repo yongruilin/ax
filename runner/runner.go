@@ -225,8 +225,10 @@ func runPushed(ctx context.Context, cfg Config, port, metadataPort int) error {
 		if cfg.PrepareTask != nil {
 			t, err := cfg.PrepareTask(push.Task, push.Workspace)
 			if err != nil {
+				prepErr := fmt.Errorf("preparing task: %w", err)
 				slog.Error("preparing pushed task failed", "error", err)
-				metaServer.SetSetupFailed(fmt.Errorf("preparing task: %w", err))
+				metaServer.SetSetupFailed(prepErr)
+				metaServer.SetCommandResult(-1, prepErr.Error())
 				<-ctx.Done()
 				return nil
 			}
@@ -238,6 +240,7 @@ func runPushed(ctx context.Context, cfg Config, port, metadataPort int) error {
 		if err := runTask(ctx, pushed, metaServer, push.Task, push.Workspace, true); err != nil {
 			slog.Error("task failed to start", "error", err)
 			metaServer.SetSetupFailed(err)
+			metaServer.SetCommandResult(-1, err.Error())
 			<-ctx.Done()
 		}
 		return nil
