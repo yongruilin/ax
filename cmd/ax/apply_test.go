@@ -31,6 +31,9 @@ type mockAXClient struct {
 	createTaskFn      func(ctx context.Context, in *v1alpha1.CreateTaskRequest, opts ...grpc.CallOption) (*v1alpha1.Task, error)
 	getWorkspaceFn    func(ctx context.Context, in *v1alpha1.GetWorkspaceRequest, opts ...grpc.CallOption) (*v1alpha1.Workspace, error)
 	createWorkspaceFn func(ctx context.Context, in *v1alpha1.CreateWorkspaceRequest, opts ...grpc.CallOption) (*v1alpha1.Workspace, error)
+	getBudgetFn       func(ctx context.Context, in *v1alpha1.GetBudgetRequest, opts ...grpc.CallOption) (*v1alpha1.Budget, error)
+	createBudgetFn    func(ctx context.Context, in *v1alpha1.CreateBudgetRequest, opts ...grpc.CallOption) (*v1alpha1.Budget, error)
+	updateBudgetFn    func(ctx context.Context, in *v1alpha1.UpdateBudgetRequest, opts ...grpc.CallOption) (*v1alpha1.Budget, error)
 }
 
 func (m *mockAXClient) CreateTask(ctx context.Context, in *v1alpha1.CreateTaskRequest, opts ...grpc.CallOption) (*v1alpha1.Task, error) {
@@ -52,6 +55,27 @@ func (m *mockAXClient) CreateWorkspace(ctx context.Context, in *v1alpha1.CreateW
 		return m.createWorkspaceFn(ctx, in, opts...)
 	}
 	return m.AXClient.CreateWorkspace(ctx, in, opts...)
+}
+
+func (m *mockAXClient) GetBudget(ctx context.Context, in *v1alpha1.GetBudgetRequest, opts ...grpc.CallOption) (*v1alpha1.Budget, error) {
+	if m.getBudgetFn != nil {
+		return m.getBudgetFn(ctx, in, opts...)
+	}
+	return m.AXClient.GetBudget(ctx, in, opts...)
+}
+
+func (m *mockAXClient) CreateBudget(ctx context.Context, in *v1alpha1.CreateBudgetRequest, opts ...grpc.CallOption) (*v1alpha1.Budget, error) {
+	if m.createBudgetFn != nil {
+		return m.createBudgetFn(ctx, in, opts...)
+	}
+	return m.AXClient.CreateBudget(ctx, in, opts...)
+}
+
+func (m *mockAXClient) UpdateBudget(ctx context.Context, in *v1alpha1.UpdateBudgetRequest, opts ...grpc.CallOption) (*v1alpha1.Budget, error) {
+	if m.updateBudgetFn != nil {
+		return m.updateBudgetFn(ctx, in, opts...)
+	}
+	return m.AXClient.UpdateBudget(ctx, in, opts...)
 }
 
 func TestApplyDocument_CreateNewTask(t *testing.T) {
@@ -252,4 +276,99 @@ func TestPrintWorkspaceRow(t *testing.T) {
 	if got := buf.String(); got != want {
 		t.Errorf("printWorkspaceRow() =\n%q\nwant:\n%q", got, want)
 	}
+}
+
+func TestApplyDocument_BudgetLifecycle(t *testing.T) {
+	manifestYAML := `
+apiVersion: ax.io/v1alpha1
+kind: Budget
+metadata:
+  name: budget-demo
+  atespace: default
+spec:
+  target:
+    task:
+      name: demo-task
+  limits:
+    activeDuration: "10s"
+`
+	var node yaml.Node
+	if err := yaml.Unmarshal([]byte(manifestYAML), &node); err != nil {
+		t.Fatalf("yaml.Unmarshal() failed: %v", err)
+	}
+	docNode := node.Content[0]
+
+	var decoded v1alpha1.Budget
+	if err := docNode.Decode(&decoded); err != nil {
+		t.Fatalf("docNode.Decode() failed: %v", err)
+	}
+
+	t.Run("create", func(t *testing.T) {
+		createCalled := false
+		client := &mockAXClient{
+			getBudgetFn: func(ctx context.Context, in *v1alpha1.GetBudgetRequest, opts ...grpc.CallOption) (*v1alpha1.Budget, error) {
+				return nil, status.Error(codes.NotFound, "not found")
+			},
+			createBudgetFn: func(ctx context.Context, in *v1alpha1.CreateBudgetRequest, opts ...grpc.CallOption) (*v1alpha1.Budget, error) {
+				createCalled = true
+				return in.GetBudget(), nil
+			},
+		}
+		kind, name, outcome, err := applyDocument(t.Context(), client, docNode, nil)
+		if err != nil {
+			t.Fatalf("applyDocument() failed: %v", err)
+		}
+		if !createCalled || kind != "Budget" || name != "budget-demo" || outcome != "created" {
+			t.Errorf("applyDocument() = (%q, %q, %q, createCalled=%v), want (Budget, budget-demo, created, true)", kind, name, outcome, createCalled)
+		}
+	})
+
+	t.Run("unchanged_noop", func(t *testing.T) {
+		updateCalled := false
+		client := &mockAXClient{
+			getBudgetFn: func(ctx context.Context, in *v1alpha1.GetBudgetRequest, opts ...grpc.CallOption) (*v1alpha1.Budget, error) {
+				return &decoded, nil
+			},
+			updateBudgetFn: func(ctx context.Context, in *v1alpha1.UpdateBudgetRequest, opts ...grpc.CallOption) (*v1alpha1.Budget, error) {
+				updateCalled = true
+				return in.GetBudget(), nil
+			},
+		}
+		kind, name, outcome, err := applyDocument(t.Context(), client, docNode, nil)
+		if err != nil {
+			t.Fatalf("applyDocument() failed: %v", err)
+		}
+		if updateCalled {
+			t.Errorf("expected UpdateBudget NOT to be called when spec is unchanged")
+		}
+		if kind != "Budget" || name != "budget-demo" || outcome != "unchanged" {
+			t.Errorf("applyDocument() = (%q, %q, %q), want (Budget, budget-demo, unchanged)", kind, name, outcome)
+		}
+	})
+
+	t.Run("configured_update", func(t *testing.T) {
+		updateCalled := false
+		client := &mockAXClient{
+			getBudgetFn: func(ctx context.Context, in *v1alpha1.GetBudgetRequest, opts ...grpc.CallOption) (*v1alpha1.Budget, error) {
+				return &v1alpha1.Budget{
+					Metadata: &v1alpha1.ObjectMeta{Name: "budget-demo", Atespace: "default"},
+					Spec: &v1alpha1.BudgetSpec{
+						Target: &v1alpha1.BudgetTarget{Task: &v1alpha1.TaskTarget{Name: "demo-task"}},
+						Limits: &v1alpha1.BudgetLimits{},
+					},
+				}, nil
+			},
+			updateBudgetFn: func(ctx context.Context, in *v1alpha1.UpdateBudgetRequest, opts ...grpc.CallOption) (*v1alpha1.Budget, error) {
+				updateCalled = true
+				return in.GetBudget(), nil
+			},
+		}
+		kind, name, outcome, err := applyDocument(t.Context(), client, docNode, nil)
+		if err != nil {
+			t.Fatalf("applyDocument() failed: %v", err)
+		}
+		if !updateCalled || kind != "Budget" || name != "budget-demo" || outcome != "configured" {
+			t.Errorf("applyDocument() = (%q, %q, %q, updateCalled=%v), want (Budget, budget-demo, configured, true)", kind, name, outcome, updateCalled)
+		}
+	})
 }

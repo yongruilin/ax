@@ -120,6 +120,16 @@ func main() {
 			}
 			return
 		}
+	case "usage":
+		// Answer help and usage errors before resolving a server.
+		if _, _, help, err := parseUsageArgs(cleanArgs); help || err != nil {
+			fmt.Println(usageCmdHelp)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		}
 	}
 
 	activeTrace = startCommandTrace(cmd, opts.trace, os.Stderr)
@@ -158,6 +168,8 @@ func main() {
 		err = runPromote(serverURL, atespace, cleanArgs)
 	case "delete":
 		err = runDelete(serverURL, atespace, cleanArgs)
+	case "usage":
+		err = runUsage(serverURL, atespace, cleanArgs)
 	case "ssh":
 		err = runSSH(serverURL, atespace, kubeContext, axNamespace, cleanArgs)
 	default:
@@ -247,7 +259,7 @@ Usage:
   ax [command] [flags]
 
 Available Commands:
-  apply -f <file>         Apply resources (tasks, workspaces, gateways, models) from a file or stdin
+  apply -f <file>         Apply resources (tasks, workspaces, gateways, models, budgets) from a file or stdin
   get tasks               List tasks
   get task <name>         Get a specific task
   get workspaces          List workspaces
@@ -256,10 +268,15 @@ Available Commands:
   get gateway <name>      Get a specific gateway
   get models              List models
   get model <name>        Get a specific model
+  get budgets             List budgets
+  get budget <name>       Get a specific budget
   describe task <name>    Show detailed information about a task
   describe workspace <name> Show detailed information about a workspace
   describe gateway <name> Show detailed information about a gateway
   describe model <name>   Show detailed information about a model
+  describe budget <name>  Show detailed information about a budget
+  usage task <name>       Show active-duration usage telemetry for a task
+  usage session <id>      Show aggregated active-duration usage telemetry for a session
   ssh <task-name> [-- cmd] Run a command or shell inside the running task container
                           (Ctrl-C is forwarded; press it twice quickly, or Ctrl-\, to exit locally)
   suspend task <name>     Suspend execution of a task and checkpoint state
@@ -269,6 +286,7 @@ Available Commands:
   delete workspace <name> Delete a workspace
   delete gateway <name>   Delete a gateway
   delete model <name>     Delete a model
+  delete budget <name>    Delete a budget
   local <start|stop|status|delete> Manage local Kubernetes + Substrate + AX environment
   install                 Install or upgrade AX on a Substrate cluster
   uninstall               Uninstall AX from a Substrate cluster
@@ -292,6 +310,10 @@ func ensureKubectl(ctx context.Context) (string, error) {
 
 func getAXClient(serverURL string) (v1alpha1.AXClient, *grpc.ClientConn, error) {
 	return client.Dial(context.Background(), client.Options{ServerURL: serverURL}, activeTrace.dialOptions()...)
+}
+
+func getUsageClient(serverURL string) (v1alpha1.UsageServiceClient, *grpc.ClientConn, error) {
+	return client.DialUsage(context.Background(), client.Options{ServerURL: serverURL}, activeTrace.dialOptions()...)
 }
 
 // A nil atespace leaves manifest atespaces unchanged and lets the server default missing ones.
@@ -432,10 +454,34 @@ func applyDocument(ctx context.Context, client v1alpha1.AXClient, doc *yaml.Node
 		res, err := client.UpdateModel(ctx, &v1alpha1.UpdateModelRequest{Model: &m})
 		return head.Kind, res.GetMetadata().GetName(), outcome, err
 
+	case v1alpha1.KindBudget:
+		var b v1alpha1.Budget
+		if err := doc.Decode(&b); err != nil {
+			return "", "", "", err
+		}
+		if err := setApplyAtespace(b.Metadata, atespace); err != nil {
+			return "", "", "", err
+		}
+		existing, err := client.GetBudget(ctx, &v1alpha1.GetBudgetRequest{Atespace: b.GetMetadata().GetAtespace(), Name: b.GetMetadata().GetName()})
+		outcome, err := applyOutcome(err, existing.GetSpec(), b.GetSpec())
+		if err != nil {
+			return "", "", "", err
+		}
+		switch outcome {
+		case "created":
+			res, err := client.CreateBudget(ctx, &v1alpha1.CreateBudgetRequest{Budget: &b})
+			return head.Kind, res.GetMetadata().GetName(), outcome, err
+		case "unchanged":
+			return head.Kind, existing.GetMetadata().GetName(), outcome, nil
+		default:
+			res, err := client.UpdateBudget(ctx, &v1alpha1.UpdateBudgetRequest{Budget: &b})
+			return head.Kind, res.GetMetadata().GetName(), outcome, err
+		}
+
 	case "":
 		return "", "", "", errors.New("missing kind")
 	default:
-		return "", "", "", fmt.Errorf("unsupported kind %q (expected Task, Workspace, Gateway, or Model)", head.Kind)
+		return "", "", "", fmt.Errorf("unsupported kind %q (expected Task, Workspace, Gateway, Model, or Budget)", head.Kind)
 	}
 }
 
@@ -640,12 +686,39 @@ func runGet(serverURL, atespace string, args []string) error {
 		return yaml.NewEncoder(os.Stdout).Encode(m)
 	}
 
+	if (resource == "budgets" || resource == "budget") && len(args) == 1 {
+		budgets, err := listAll(func(pageToken string) ([]*v1alpha1.Budget, string, error) {
+			resp, err := client.ListBudgets(ctx, &v1alpha1.ListBudgetsRequest{Atespace: atespace, PageToken: pageToken})
+			return resp.GetBudgets(), resp.GetNextPageToken(), err
+		})
+		if err != nil {
+			return fmt.Errorf("listing budgets: %w", err)
+		}
+
+		w := tabwriter.NewWriter(os.Stdout, 0, 8, 3, ' ', 0)
+		fmt.Fprintln(w, "NAME\tATESPACE\tTARGET\tSTATE\tUSED/LIMIT\tAGE")
+		for _, b := range budgets {
+			printBudgetRow(w, b)
+		}
+		return w.Flush()
+	}
+
+	if (resource == "budget" || resource == "budgets") && len(args) >= 2 {
+		name := args[1]
+		b, err := client.GetBudget(ctx, &v1alpha1.GetBudgetRequest{Atespace: atespace, Name: name})
+		if err != nil {
+			return fmt.Errorf("getting budget %q: %w", name, err)
+		}
+
+		return yaml.NewEncoder(os.Stdout).Encode(b)
+	}
+
 	return fmt.Errorf("unknown resource %q", resource)
 }
 
 func runDescribe(serverURL, atespace string, args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("usage: ax describe <task|workspace|gateway|model> <name>")
+		return fmt.Errorf("usage: ax describe <task|workspace|gateway|model|budget> <name>")
 	}
 	kind := strings.ToLower(args[0])
 	name := args[1]
@@ -733,6 +806,15 @@ func runDescribe(serverURL, atespace string, args []string) error {
 		return nil
 	}
 
+	if kind == "budget" || kind == "budgets" {
+		b, err := client.GetBudget(ctx, &v1alpha1.GetBudgetRequest{Atespace: atespace, Name: name})
+		if err != nil {
+			return fmt.Errorf("getting budget %q: %w", name, err)
+		}
+		describeBudget(os.Stdout, b)
+		return nil
+	}
+
 	if kind == "workspace" || kind == "workspaces" {
 		ws, err := client.GetWorkspace(ctx, &v1alpha1.GetWorkspaceRequest{Atespace: atespace, Name: name})
 		if err != nil {
@@ -753,7 +835,7 @@ func runDescribe(serverURL, atespace string, args []string) error {
 // runDelete removes one resource by kind and name.
 func runDelete(serverURL, atespace string, args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("usage: ax delete <task|workspace|gateway|model> <name>")
+		return fmt.Errorf("usage: ax delete <task|workspace|gateway|model|budget> <name>")
 	}
 	kind, err := normalizeKind(args[0])
 	if err != nil {
@@ -790,6 +872,8 @@ func deleteResource(ctx context.Context, client v1alpha1.AXClient, kind, atespac
 		_, err = client.DeleteGateway(ctx, &v1alpha1.DeleteGatewayRequest{Atespace: atespace, Name: name})
 	case v1alpha1.KindModel:
 		_, err = client.DeleteModel(ctx, &v1alpha1.DeleteModelRequest{Atespace: atespace, Name: name})
+	case v1alpha1.KindBudget:
+		_, err = client.DeleteBudget(ctx, &v1alpha1.DeleteBudgetRequest{Atespace: atespace, Name: name})
 	default:
 		return fmt.Errorf("unsupported kind %q", kind)
 	}
@@ -813,10 +897,12 @@ func normalizeKind(kind string) (string, error) {
 		return v1alpha1.KindGateway, nil
 	case "model":
 		return v1alpha1.KindModel, nil
+	case "budget":
+		return v1alpha1.KindBudget, nil
 	case "":
 		return "", errors.New("missing kind")
 	default:
-		return "", fmt.Errorf("unsupported kind %q (expected task, workspace, gateway, or model)", kind)
+		return "", fmt.Errorf("unsupported kind %q (expected task, workspace, gateway, model, or budget)", kind)
 	}
 }
 
@@ -1103,7 +1189,7 @@ func runSSH(serverURL, atespace, kubeContext, axNamespace string, args []string)
 	}
 
 	if task.Status.GetState() != v1alpha1.TaskState_TASK_STATE_RUNNING {
-		return fmt.Errorf("task %q is in state %q (must be Running to ssh)", taskName, v1alpha1.FormatTaskState(task))
+		return sshNotRunningError(taskName, task)
 	}
 
 	if !task.GetSpec().GetDebug() {
@@ -1159,6 +1245,24 @@ func runSSH(serverURL, atespace, kubeContext, axNamespace string, args []string)
 	}
 
 	return nil
+}
+
+// sshNotRunningError builds the user-facing error when `ax ssh` targets a task
+// whose actor is not Running. When the task was suspended due to an exhausted
+// budget (WithinBudget=False / BudgetExhausted), it adds an actionable hint
+// showing how to top up and resume.
+func sshNotRunningError(taskName string, task *v1alpha1.Task) error {
+	for _, c := range task.GetStatus().GetConditions() {
+		if c.GetType() == v1alpha1.ConditionWithinBudget && c.GetStatus() == "False" && c.GetReason() == v1alpha1.ReasonBudgetExhausted {
+			if msg := c.GetMessage(); msg != "" {
+				return fmt.Errorf("task %q is in state %q because its budget is exhausted (%s)\nHint: top up or delete the budget (e.g. `ax get budgets` / `ax apply -f <budget.yaml>`), then run `ax resume task %s`",
+					taskName, v1alpha1.FormatTaskState(task), msg, taskName)
+			}
+			return fmt.Errorf("task %q is in state %q because its budget is exhausted\nHint: top up or delete the budget (e.g. `ax get budgets` / `ax apply -f <budget.yaml>`), then run `ax resume task %s`",
+				taskName, v1alpha1.FormatTaskState(task), taskName)
+		}
+	}
+	return fmt.Errorf("task %q is in state %q (must be Running to ssh)", taskName, v1alpha1.FormatTaskState(task))
 }
 
 func dialGuest(targetActor, kubeContext, axNamespace string) (*guest.Client, func(), error) {

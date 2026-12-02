@@ -81,24 +81,45 @@ func ServerURL(ctx context.Context, opts Options) (string, error) {
 	})
 }
 
-// Dial returns a client for the ax-server at ServerURL(ctx, opts). The caller
-// closes the returned connection.
-//
-// The connection is plaintext, which is what ax-server serves. dialOpts are
-// applied after that default.
-func Dial(ctx context.Context, opts Options, dialOpts ...grpc.DialOption) (v1alpha1.AXClient, *grpc.ClientConn, error) {
+func dialConn(ctx context.Context, opts Options, dialOpts ...grpc.DialOption) (*grpc.ClientConn, error) {
 	serverURL, err := ServerURL(ctx, opts)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	target := strings.TrimPrefix(serverURL, "http://")
 	target = strings.TrimPrefix(target, "https://")
 	all := append([]grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}, dialOpts...)
 	conn, err := grpc.NewClient(target, all...)
 	if err != nil {
-		return nil, nil, fmt.Errorf("connecting to %s: %w", target, err)
+		return nil, fmt.Errorf("connecting to %s: %w", target, err)
+	}
+	return conn, nil
+}
+
+// Dial returns a client for the ax-server at ServerURL(ctx, opts). The caller
+// closes the returned connection.
+//
+// The connection is plaintext, which is what ax-server serves. dialOpts are
+// applied after that default.
+func Dial(ctx context.Context, opts Options, dialOpts ...grpc.DialOption) (v1alpha1.AXClient, *grpc.ClientConn, error) {
+	conn, err := dialConn(ctx, opts, dialOpts...)
+	if err != nil {
+		return nil, nil, err
 	}
 	return v1alpha1.NewAXClient(conn), conn, nil
+}
+
+// DialUsage returns a UsageService client for the ax-server at
+// ServerURL(ctx, opts). The caller closes the returned connection.
+//
+// The connection is plaintext, which is what ax-server serves. dialOpts are
+// applied after that default.
+func DialUsage(ctx context.Context, opts Options, dialOpts ...grpc.DialOption) (v1alpha1.UsageServiceClient, *grpc.ClientConn, error) {
+	conn, err := dialConn(ctx, opts, dialOpts...)
+	if err != nil {
+		return nil, nil, err
+	}
+	return v1alpha1.NewUsageServiceClient(conn), conn, nil
 }
 
 // Context is a context defined in the user's kubeconfig files.
