@@ -307,7 +307,7 @@ func TestBudget_ActiveWindowsUsageAndClaimDue(t *testing.T) {
 	}
 
 	// MarkBudgetExhaustedCAS rejects stale expectedVersion.
-	if _, err := s.MarkBudgetExhaustedCAS(ctx, "default", "b1", b.GetStatus().GetVersion()+99, "t1", "actor-uid-1", true, nil, nil); !errors.Is(err, store.ErrVersionMismatch) {
+	if _, err := s.MarkBudgetExhaustedCAS(ctx, "default", "b1", b.GetStatus().GetVersion()+99, "t1", "actor-uid-1", true, nil, nil, nil); !errors.Is(err, store.ErrVersionMismatch) {
 		t.Fatalf("stale CAS err = %v, want ErrVersionMismatch", err)
 	}
 
@@ -315,12 +315,18 @@ func TestBudget_ActiveWindowsUsageAndClaimDue(t *testing.T) {
 	ex, err := s.MarkBudgetExhaustedCAS(ctx, "default", "b1", b.GetStatus().GetVersion(), "t1", "actor-uid-1", true,
 		&v1alpha1.Condition{Type: v1alpha1.ConditionWithinBudget, Status: "False", Reason: v1alpha1.ReasonBudgetExhausted, Message: "exhausted"},
 		&v1alpha1.Condition{Type: v1alpha1.BudgetConditionWithinLimits, Status: "False", Reason: v1alpha1.BudgetReasonExhausted, Message: "exhausted"},
+		func(finalUsage time.Duration) string { return "finalized=" + finalUsage.String() },
 	)
 	if err != nil {
 		t.Fatalf("MarkBudgetExhaustedCAS: %v", err)
 	}
 	if ex.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED || ex.GetStatus().GetUsage().GetActiveDuration().AsDuration() != 10*time.Second {
 		t.Fatalf("unexpected exhausted budget: %+v", ex.GetStatus())
+	}
+	for _, c := range ex.GetStatus().GetConditions() {
+		if c.GetType() == v1alpha1.BudgetConditionWithinLimits && c.GetMessage() != "finalized=10s" {
+			t.Fatalf("budget WithinLimits message = %q, want finalized=10s", c.GetMessage())
+		}
 	}
 	if wp, err := s.GetBudgetWarnedPercent(ctx, "default", "b1"); err != nil || wp != 100 {
 		t.Fatalf("warned_percent after exhaustion = (%d, %v), want (100, nil)", wp, err)
@@ -598,7 +604,7 @@ func TestBudget_WarningThresholdsAndWarnOnlyExhaustionStore(t *testing.T) {
 		t.Fatalf("expected WARNING claim at 10s, got %+v, %v", due, err)
 	}
 	exWarnOnly, err := s.MarkBudgetExhaustedCAS(ctx, "default", "b-warn", warned.GetStatus().GetVersion(), "t-warn", "actor-warn", false, nil,
-		&v1alpha1.Condition{Type: v1alpha1.BudgetConditionWithinLimits, Status: "False", Reason: v1alpha1.BudgetReasonExhausted, Message: "warnonly exhausted"})
+		&v1alpha1.Condition{Type: v1alpha1.BudgetConditionWithinLimits, Status: "False", Reason: v1alpha1.BudgetReasonExhausted, Message: "warnonly exhausted"}, nil)
 	if err != nil {
 		t.Fatalf("MarkBudgetExhaustedCAS(closeWindow=false): %v", err)
 	}
@@ -618,7 +624,7 @@ func TestBudget_WarningThresholdsAndWarnOnlyExhaustionStore(t *testing.T) {
 	// Escalation EXHAUSTED -> EXHAUSTED with closeWindow=true must succeed and close the window!
 	exEscalated, err := s.MarkBudgetExhaustedCAS(ctx, "default", "b-warn", exWarnOnly.GetStatus().GetVersion(), "t-warn", "actor-warn", true,
 		&v1alpha1.Condition{Type: v1alpha1.ConditionWithinBudget, Status: "False", Reason: v1alpha1.ReasonBudgetExhausted},
-		&v1alpha1.Condition{Type: v1alpha1.BudgetConditionWithinLimits, Status: "False", Reason: v1alpha1.BudgetReasonExhausted})
+		&v1alpha1.Condition{Type: v1alpha1.BudgetConditionWithinLimits, Status: "False", Reason: v1alpha1.BudgetReasonExhausted}, nil)
 	if err != nil {
 		t.Fatalf("MarkBudgetExhaustedCAS(EXHAUSTED->EXHAUSTED escalation): %v", err)
 	}
@@ -627,5 +633,17 @@ func TestBudget_WarningThresholdsAndWarnOnlyExhaustionStore(t *testing.T) {
 	}
 	if openWins, err := s.ListOpenActiveWindows(ctx); err != nil || len(openWins) != 0 {
 		t.Fatalf("expected 0 open windows after escalation closeWindow=true, got %+v, %v", openWins, err)
+	}
+
+	// FreezeTaskBudgetsOnDelete snapshots usage onto frozen budget AND deletes actor_active_windows row.
+	frozen, err := s.FreezeTaskBudgetsOnDelete(ctx, "default", "t-warn", "uid-warn", "actor-warn")
+	if err != nil || len(frozen) != 1 || frozen[0].GetStatus().GetUsage().GetActiveDuration().AsDuration() != 15*time.Second {
+		t.Fatalf("FreezeTaskBudgetsOnDelete = (%+v, %v), want 1 frozen budget with 15s usage", frozen, err)
+	}
+	if uidAfter, err := s.LookupTaskActorUID(ctx, "default", "uid-warn"); !errors.Is(err, store.ErrNotFound) || uidAfter != "" {
+		t.Fatalf("LookupTaskActorUID after delete = (%q, %v), want (\"\", ErrNotFound)", uidAfter, err)
+	}
+	if usageAfter, err := s.GetActorUsage(ctx, "default", "actor-warn"); err != nil || usageAfter.GetEffectiveActive().AsDuration() != 0 {
+		t.Fatalf("GetActorUsage after delete = (%+v, %v), want 0s", usageAfter, err)
 	}
 }

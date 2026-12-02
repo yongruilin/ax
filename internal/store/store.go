@@ -219,11 +219,15 @@ type Store interface {
 	// closeWindow is true (otherwise snapshots live usage and recomputes
 	// next_trigger_at while keeping the window open), marks the budget EXHAUSTED
 	// with warned_percent=100, next_threshold_ms=NULL, and budgetCond, bumps
-	// version, and upserts taskCond on the task when non-nil.
-	MarkBudgetExhaustedCAS(ctx context.Context, atespace, budgetName string, expectedVersion int64, taskName, actorUID string, closeWindow bool, taskCond, budgetCond *v1alpha1.Condition) (*v1alpha1.Budget, error)
+	// version, and upserts taskCond on the task when non-nil. If formatMsg is
+	// non-nil, it is invoked with the exact finalized usage snapshot inside the
+	// transaction and its result populates both budgetCond.Message and
+	// taskCond.Message so status.usage and condition messages stay identical.
+	MarkBudgetExhaustedCAS(ctx context.Context, atespace, budgetName string, expectedVersion int64, taskName, actorUID string, closeWindow bool, taskCond, budgetCond *v1alpha1.Condition, formatMsg func(finalUsage time.Duration) string) (*v1alpha1.Budget, error)
 	// FreezeTaskBudgetsOnDelete atomically closes any active window for the task,
 	// snapshots final usage, marks governing budgets INACTIVE with TargetDeleted,
-	// and preserves target_uid even if actorUID is empty.
+	// preserves target_uid even if actorUID is empty, and deletes the task's
+	// actor_active_windows row(s) so table size stays bounded by live tasks.
 	FreezeTaskBudgetsOnDelete(ctx context.Context, atespace, taskName, taskUID, actorUID string) ([]*v1alpha1.Budget, error)
 	// DeleteBudget removes a budget, returning ErrNotFound if missing, and
 	// recomputes or clears next_trigger_at on any open window.

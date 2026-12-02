@@ -528,7 +528,8 @@ func (s *MemoryStore) MarkBudgetWarnedCAS(
 // or EXHAUSTED, rejecting INACTIVE), closes the active window iff closeWindow
 // is true (otherwise snapshots live usage and recomputes next_trigger_at while
 // leaving the window open), marks the budget EXHAUSTED with warned_percent=100,
-// bumps version, and upserts taskCond when non-nil.
+// bumps version, and upserts taskCond when non-nil. When formatMsg is non-nil,
+// it formats condition messages using the exact finalized usage snapshot.
 func (s *MemoryStore) MarkBudgetExhaustedCAS(
 	_ context.Context,
 	atespace, budgetName string,
@@ -536,6 +537,7 @@ func (s *MemoryStore) MarkBudgetExhaustedCAS(
 	taskName, actorUID string,
 	closeWindow bool,
 	taskCond, budgetCond *v1alpha1.Condition,
+	formatMsg func(finalUsage time.Duration) string,
 ) (*v1alpha1.Budget, error) {
 	atespace = defaultAtespace(atespace)
 	key := taskKey(atespace, budgetName)
@@ -599,6 +601,17 @@ func (s *MemoryStore) MarkBudgetExhaustedCAS(
 	if foundWindow || cur.Status.Usage == nil {
 		cur.Status.Usage = &v1alpha1.BudgetUsage{
 			ActiveDuration: durationpb.New(time.Duration(usageMs) * time.Millisecond),
+		}
+	}
+	if formatMsg != nil {
+		msg := formatMsg(cur.Status.Usage.GetActiveDuration().AsDuration())
+		if budgetCond != nil {
+			budgetCond = clone(budgetCond)
+			budgetCond.Message = msg
+		}
+		if taskCond != nil {
+			taskCond = clone(taskCond)
+			taskCond.Message = msg
 		}
 	}
 	if budgetCond != nil {
@@ -691,6 +704,18 @@ func (s *MemoryStore) FreezeTaskBudgetsOnDelete(_ context.Context, atespace, tas
 		b.Metadata.UpdateTime = timestamppb.New(now)
 		entry.claimUntil = nil
 		frozen = append(frozen, clone(b))
+	}
+	// Delete the task's actor_active_windows row(s) after snapshotting final
+	// usage onto frozen budgets so table size stays bounded by live tasks.
+	if actorUID != "" {
+		delete(s.windows, taskKey(atespace, actorUID))
+	}
+	if taskUID != "" {
+		for k, w := range s.windows {
+			if w.Atespace == atespace && w.TaskUID == taskUID {
+				delete(s.windows, k)
+			}
+		}
 	}
 	sortBudgetsAsc(frozen)
 	return frozen, nil

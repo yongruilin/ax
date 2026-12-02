@@ -261,6 +261,15 @@ func TestController_ExpiryLoopEnforcesExhaustionAndMetrics(t *testing.T) {
 	ctrl.Start(ctx)
 	t.Cleanup(func() { _ = ctrl.Shutdown(context.Background()) })
 
+	// Simulate 125ms SuspendActor RPC latency so pre-suspend liveUsage (11s)
+	// differs from finalized post-suspend usage (11.125s): Budget.status.usage,
+	// Budget WithinLimits message, Task WithinBudget message, and ax.budget.exhausted
+	// MUST all agree on 11.125s.
+	actors.onSuspend = func(context.Context, string, string) error {
+		clk.Advance(125 * time.Millisecond)
+		return nil
+	}
+
 	// Advance past 10s limit and wake expiry loop.
 	clk.Advance(11 * time.Second)
 	ctrl.TriggerExpiry()
@@ -272,6 +281,23 @@ func TestController_ExpiryLoopEnforcesExhaustionAndMetrics(t *testing.T) {
 			strings.Contains(logs.String(), `"event":"ax.budget.exhausted"`)
 	}, "budget b-1 to become EXHAUSTED and emit ax.budget.exhausted")
 
+	gotBudget, err := st.GetBudget(ctx, "default", "b-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := gotBudget.GetStatus().GetUsage().GetActiveDuration().AsDuration(); got != 11125*time.Millisecond {
+		t.Fatalf("budget finalized usage = %v, want 11.125s", got)
+	}
+	var budgetCondMsg string
+	for _, c := range gotBudget.GetStatus().GetConditions() {
+		if c.GetType() == v1alpha1.BudgetConditionWithinLimits {
+			budgetCondMsg = c.GetMessage()
+		}
+	}
+	if !strings.Contains(budgetCondMsg, "11.125s") {
+		t.Errorf("budget WithinLimits message = %q, want finalized 11.125s", budgetCondMsg)
+	}
+
 	// Verify actor was suspended and ActorHolder.Hold("ax/budget") was invoked.
 	if got := actors.ActorState("default", "task-1"); got != ateapipb.ActorState_ACTOR_STATE_SUSPENDED {
 		t.Errorf("actor state = %v, want SUSPENDED", got)
@@ -281,7 +307,8 @@ func TestController_ExpiryLoopEnforcesExhaustionAndMetrics(t *testing.T) {
 		t.Errorf("unexpected holder calls: %+v", calls)
 	}
 
-	// Verify Task has both WorkspaceReady and WithinBudget=False(BudgetExhausted).
+	// Verify Task has both WorkspaceReady and WithinBudget=False(BudgetExhausted)
+	// with the exact same finalized 11.125s message.
 	gotTask, err := st.GetTask(ctx, "default", "task-1")
 	if err != nil {
 		t.Fatal(err)
@@ -293,15 +320,18 @@ func TestController_ExpiryLoopEnforcesExhaustionAndMetrics(t *testing.T) {
 		}
 		if c.GetType() == v1alpha1.ConditionWithinBudget && c.GetStatus() == "False" && c.GetReason() == v1alpha1.ReasonBudgetExhausted {
 			hasWithin = true
+			if c.GetMessage() != budgetCondMsg {
+				t.Errorf("task WithinBudget message = %q, want exact match with budget %q", c.GetMessage(), budgetCondMsg)
+			}
 		}
 	}
 	if !hasWS || !hasWithin {
 		t.Errorf("expected WorkspaceReady=True and WithinBudget=False, got %+v", gotTask.GetStatus().GetConditions())
 	}
 
-	// Verify structured ax.budget.exhausted event was emitted to logs.
-	if !strings.Contains(logs.String(), `"event":"ax.budget.exhausted"`) {
-		t.Errorf("expected ax.budget.exhausted event in logs, got:\n%s", logs.String())
+	// Verify structured ax.budget.exhausted event carries exact finalized usage_ms=11125.
+	if !strings.Contains(logs.String(), `"event":"ax.budget.exhausted"`) || !strings.Contains(logs.String(), `"usage_ms":11125`) {
+		t.Errorf("expected ax.budget.exhausted event with usage_ms:11125 in logs, got:\n%s", logs.String())
 	}
 
 	// Verify metrics have low-cardinality labels ONLY (zero atespace/budget/task/actor IDs).

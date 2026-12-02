@@ -796,7 +796,8 @@ func (s *Store) MarkBudgetWarnedCAS(
 // is true (otherwise snapshots live usage and recomputes next_trigger_at while
 // leaving the window open), marks the budget EXHAUSTED with warned_percent=100,
 // next_threshold_ms=NULL, and budgetCond, bumps version, and upserts taskCond
-// on the task when non-nil.
+// on the task when non-nil. When formatMsg is non-nil, it formats condition
+// messages using the exact finalized usage snapshot committed in this TX.
 func (s *Store) MarkBudgetExhaustedCAS(
 	ctx context.Context,
 	atespace, budgetName string,
@@ -804,6 +805,7 @@ func (s *Store) MarkBudgetExhaustedCAS(
 	taskName, actorUID string,
 	closeWindow bool,
 	taskCond, budgetCond *v1alpha1.Condition,
+	formatMsg func(finalUsage time.Duration) string,
 ) (*v1alpha1.Budget, error) {
 	atespace = defaultAtespace(atespace)
 
@@ -877,6 +879,17 @@ func (s *Store) MarkBudgetExhaustedCAS(
 		if foundWindow || b.Status.Usage == nil {
 			b.Status.Usage = &v1alpha1.BudgetUsage{
 				ActiveDuration: durationpb.New(time.Duration(usageMs) * time.Millisecond),
+			}
+		}
+		if formatMsg != nil {
+			msg := formatMsg(b.Status.Usage.GetActiveDuration().AsDuration())
+			if budgetCond != nil {
+				budgetCond = proto.Clone(budgetCond).(*v1alpha1.Condition)
+				budgetCond.Message = msg
+			}
+			if taskCond != nil {
+				taskCond = proto.Clone(taskCond).(*v1alpha1.Condition)
+				taskCond.Message = msg
 			}
 		}
 		if budgetCond != nil {
@@ -1054,6 +1067,25 @@ func (s *Store) FreezeTaskBudgetsOnDelete(ctx context.Context, atespace, taskNam
 				return fmt.Errorf("freezing budget %s/%s: %w", atespace, r.name, err)
 			}
 			frozen = append(frozen, &b)
+		}
+
+		// Delete the task's actor_active_windows row(s) after snapshotting final
+		// usage onto frozen budgets so table size stays bounded by live tasks.
+		if actorUID != "" {
+			if _, err := tx.Exec(ctx, `
+				DELETE FROM actor_active_windows
+				WHERE atespace = $1 AND actor_uid = $2`,
+				atespace, actorUID); err != nil {
+				return fmt.Errorf("deleting actor active window %s/%s: %w", atespace, actorUID, err)
+			}
+		}
+		if taskUID != "" {
+			if _, err := tx.Exec(ctx, `
+				DELETE FROM actor_active_windows
+				WHERE atespace = $1 AND task_uid = $2`,
+				atespace, taskUID); err != nil {
+				return fmt.Errorf("deleting task active windows %s/%s: %w", atespace, taskUID, err)
+			}
 		}
 		return nil
 	})

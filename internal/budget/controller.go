@@ -493,26 +493,27 @@ func (c *Controller) ExhaustBudgetLocked(
 		}
 	}
 
+	formatMsg := func(finalUsage time.Duration) string {
+		if warnOnly {
+			return fmt.Sprintf("Budget %q exhausted (action=WarnOnly; task not suspended): active duration %s reached limit %s",
+				budgetName, finalUsage.Truncate(time.Millisecond), limit)
+		}
+		return fmt.Sprintf("Budget %q exhausted: active duration %s reached limit %s",
+			budgetName, finalUsage.Truncate(time.Millisecond), limit)
+	}
+
 	var taskCond *v1alpha1.Condition
-	var budgetMsg string
-	if warnOnly {
-		budgetMsg = fmt.Sprintf("Budget %q exhausted (action=WarnOnly; task not suspended): active duration %s reached limit %s",
-			budgetName, liveUsage.Truncate(time.Millisecond), limit)
-	} else {
-		budgetMsg = fmt.Sprintf("Budget %q exhausted: active duration %s reached limit %s",
-			budgetName, liveUsage.Truncate(time.Millisecond), limit)
+	if !warnOnly {
 		taskCond = &v1alpha1.Condition{
-			Type:    v1alpha1.ConditionWithinBudget,
-			Status:  "False",
-			Reason:  v1alpha1.ReasonBudgetExhausted,
-			Message: budgetMsg,
+			Type:   v1alpha1.ConditionWithinBudget,
+			Status: "False",
+			Reason: v1alpha1.ReasonBudgetExhausted,
 		}
 	}
 	budgetCond := &v1alpha1.Condition{
-		Type:    v1alpha1.BudgetConditionWithinLimits,
-		Status:  "False",
-		Reason:  v1alpha1.BudgetReasonExhausted,
-		Message: budgetMsg,
+		Type:   v1alpha1.BudgetConditionWithinLimits,
+		Status: "False",
+		Reason: v1alpha1.BudgetReasonExhausted,
 	}
 
 	updated, err := c.store.MarkBudgetExhaustedCAS(
@@ -525,6 +526,7 @@ func (c *Controller) ExhaustBudgetLocked(
 		!warnOnly,
 		taskCond,
 		budgetCond,
+		formatMsg,
 	)
 	if err != nil {
 		if !errors.Is(err, store.ErrVersionMismatch) {
@@ -547,11 +549,11 @@ func (c *Controller) ExhaustBudgetLocked(
 	}
 
 	c.metrics.recordExhaustion(ctx, DimensionActiveDuration, action)
-	snapUsage := liveUsage
-	if u := updated.GetStatus().GetUsage().GetActiveDuration(); u != nil && u.AsDuration() > snapUsage {
-		snapUsage = u.AsDuration()
+	finalUsage := liveUsage
+	if u := updated.GetStatus().GetUsage().GetActiveDuration(); u != nil {
+		finalUsage = u.AsDuration()
 	}
-	emitBudgetExhausted(ctx, updated, actorUID, limit, snapUsage)
+	emitBudgetExhausted(ctx, updated, actorUID, limit, finalUsage)
 	return updated, nil
 }
 

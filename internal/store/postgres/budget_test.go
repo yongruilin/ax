@@ -109,6 +109,7 @@ func TestPostgresBudget_PinConflictFreezeAndUsage(t *testing.T) {
 	ex, err := s.MarkBudgetExhaustedCAS(ctx, "default", "b1", due[0].BudgetVersion, "task-pg", "pg-actor-1", true,
 		&v1alpha1.Condition{Type: v1alpha1.ConditionWithinBudget, Status: "False", Reason: v1alpha1.ReasonBudgetExhausted},
 		&v1alpha1.Condition{Type: v1alpha1.BudgetConditionWithinLimits, Status: "False", Reason: v1alpha1.BudgetReasonExhausted},
+		func(finalUsage time.Duration) string { return "finalized=" + finalUsage.String() },
 	)
 	if err != nil || ex.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED {
 		t.Fatalf("MarkBudgetExhaustedCAS = %+v, %v", ex, err)
@@ -188,7 +189,7 @@ func TestPostgresBudget_WarningAndWarnOnlyExhaustion(t *testing.T) {
 		t.Fatalf("ClaimDueBudgets(exhaust from WARNING) = %+v, %v", dueEx, err)
 	}
 	exWO, err := s.MarkBudgetExhaustedCAS(ctx, "default", "b-pg-warn", warned.GetStatus().GetVersion(), "task-pg-warn", "pg-actor-warn", false, nil,
-		&v1alpha1.Condition{Type: v1alpha1.BudgetConditionWithinLimits, Status: "False", Reason: v1alpha1.BudgetReasonExhausted, Message: "WarnOnly exhausted"})
+		&v1alpha1.Condition{Type: v1alpha1.BudgetConditionWithinLimits, Status: "False", Reason: v1alpha1.BudgetReasonExhausted, Message: "WarnOnly exhausted"}, nil)
 	if err != nil || exWO.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED {
 		t.Fatalf("MarkBudgetExhaustedCAS(closeWindow=false) = (%+v, %v)", exWO.GetStatus(), err)
 	}
@@ -210,11 +211,19 @@ func TestPostgresBudget_WarningAndWarnOnlyExhaustion(t *testing.T) {
 	// Escalation EXHAUSTED -> EXHAUSTED with closeWindow=true succeeds and closes window.
 	exEsc, err := s.MarkBudgetExhaustedCAS(ctx, "default", "b-pg-warn", exWO.GetStatus().GetVersion(), "task-pg-warn", "pg-actor-warn", true,
 		&v1alpha1.Condition{Type: v1alpha1.ConditionWithinBudget, Status: "False", Reason: v1alpha1.ReasonBudgetExhausted},
-		&v1alpha1.Condition{Type: v1alpha1.BudgetConditionWithinLimits, Status: "False", Reason: v1alpha1.BudgetReasonExhausted})
+		&v1alpha1.Condition{Type: v1alpha1.BudgetConditionWithinLimits, Status: "False", Reason: v1alpha1.BudgetReasonExhausted}, nil)
 	if err != nil || exEsc.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED {
 		t.Fatalf("MarkBudgetExhaustedCAS(escalation closeWindow=true) = (%+v, %v)", exEsc.GetStatus(), err)
 	}
 	if openAfter, err := s.ListOpenActiveWindows(ctx); err != nil || len(openAfter) != 0 {
 		t.Fatalf("expected 0 open windows after escalation, got (%+v, %v)", openAfter, err)
+	}
+
+	// FreezeTaskBudgetsOnDelete snapshots usage onto frozen budget AND deletes actor_active_windows row.
+	if frozen, err := s.FreezeTaskBudgetsOnDelete(ctx, "default", "task-pg-warn", "pg-uid-warn", "pg-actor-warn"); err != nil || len(frozen) != 1 || frozen[0].GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_INACTIVE {
+		t.Fatalf("FreezeTaskBudgetsOnDelete = (%+v, %v)", frozen, err)
+	}
+	if uidAfter, err := s.LookupTaskActorUID(ctx, "default", "pg-uid-warn"); !errors.Is(err, store.ErrNotFound) || uidAfter != "" {
+		t.Fatalf("LookupTaskActorUID after delete = (%q, %v), want (\"\", ErrNotFound)", uidAfter, err)
 	}
 }
