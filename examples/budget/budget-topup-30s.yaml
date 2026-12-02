@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Top-up budget raising activeDuration from 10s to 30s.
+# Top-up budget raising activeDuration from 10s to 30s (with 80% warning re-armed).
 # Applying this flips an Exhausted budget back to Active WITHOUT auto-resuming the task.
 apiVersion: ax.io/v1alpha1
 kind: Budget
@@ -25,3 +25,4 @@ spec:
       name: budget-demo-task
   limits:
     activeDuration: "30s"
+  warnAtPercent: [80]

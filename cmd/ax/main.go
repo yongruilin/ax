@@ -696,7 +696,7 @@ func runGet(serverURL, atespace string, args []string) error {
 		}
 
 		w := tabwriter.NewWriter(os.Stdout, 0, 8, 3, ' ', 0)
-		fmt.Fprintln(w, "NAME\tATESPACE\tTARGET\tSTATE\tUSED/LIMIT\tAGE")
+		fmt.Fprintln(w, "NAME\tATESPACE\tTARGET\tACTION\tSTATE\tUSED/LIMIT\tAGE")
 		for _, b := range budgets {
 			printBudgetRow(w, b)
 		}

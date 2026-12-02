@@ -17,6 +17,8 @@ package main
 import (
 	"fmt"
 	"io"
+	"slices"
+	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -47,15 +49,29 @@ func formatBudgetUsedLimit(b *v1alpha1.Budget) string {
 	return fmt.Sprintf("%s / %s", used, limit)
 }
 
+func formatWarnAtPercent(pcts []int32) string {
+	if len(pcts) == 0 {
+		return ""
+	}
+	sorted := slices.Clone(pcts)
+	slices.Sort(sorted)
+	parts := make([]string, len(sorted))
+	for i, p := range sorted {
+		parts[i] = fmt.Sprintf("%d%%", p)
+	}
+	return strings.Join(parts, ", ")
+}
+
 func printBudgetRow(w io.Writer, b *v1alpha1.Budget) {
 	age := "<unknown>"
 	if ct := b.GetMetadata().GetCreateTime(); ct != nil {
 		age = formatAge(time.Since(ct.AsTime()))
 	}
-	fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
+	fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 		b.GetMetadata().GetName(),
 		b.GetMetadata().GetAtespace(),
 		formatBudgetTarget(b.GetSpec().GetTarget()),
+		v1alpha1.EffectiveBudgetAction(b),
 		v1alpha1.FormatBudgetState(b),
 		formatBudgetUsedLimit(b),
 		age,
@@ -73,6 +89,10 @@ func describeBudget(out io.Writer, b *v1alpha1.Budget) {
 		fmt.Fprintf(out, "UID:          %s\n", uid)
 	}
 	fmt.Fprintf(out, "State:        %s\n", v1alpha1.FormatBudgetState(b))
+	fmt.Fprintf(out, "Action:       %s\n", v1alpha1.EffectiveBudgetAction(b))
+	if warnStr := formatWarnAtPercent(spec.GetWarnAtPercent()); warnStr != "" {
+		fmt.Fprintf(out, "Warn At:      %s\n", warnStr)
+	}
 	if ver := st.GetVersion(); ver > 0 {
 		fmt.Fprintf(out, "Version:      %d\n", ver)
 	}

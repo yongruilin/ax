@@ -49,7 +49,7 @@ func TestPrintBudgetRow(t *testing.T) {
 		},
 	})
 	got := buf.String()
-	for _, want := range []string{"budget-demo", "default", "task/demo-task", "Active", "0s / 10s"} {
+	for _, want := range []string{"budget-demo", "default", "task/demo-task", "Suspend", "Active", "0s / 10s"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("printBudgetRow() = %q, missing %q", got, want)
 		}
@@ -60,17 +60,19 @@ func TestDescribeBudget(t *testing.T) {
 	b := &v1alpha1.Budget{
 		Metadata: &v1alpha1.ObjectMeta{Name: "budget-demo", Atespace: "default", Uid: "b-uid-1"},
 		Spec: &v1alpha1.BudgetSpec{
-			Target: &v1alpha1.BudgetTarget{Task: &v1alpha1.TaskTarget{Name: "demo-task"}},
-			Limits: &v1alpha1.BudgetLimits{ActiveDuration: durationpb.New(10 * time.Second)},
+			Target:        &v1alpha1.BudgetTarget{Task: &v1alpha1.TaskTarget{Name: "demo-task"}},
+			Limits:        &v1alpha1.BudgetLimits{ActiveDuration: durationpb.New(10 * time.Second)},
+			WarnAtPercent: []int32{80, 60},
+			Action:        v1alpha1.BudgetActionWarnOnly,
 		},
 		Status: &v1alpha1.BudgetStatus{
-			State:     v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED,
+			State:     v1alpha1.BudgetState_BUDGET_STATE_WARNING,
 			TargetUid: "task-uid-1",
 			Version:   3,
-			Usage:     &v1alpha1.BudgetUsage{ActiveDuration: durationpb.New(10250 * time.Millisecond)},
+			Usage:     &v1alpha1.BudgetUsage{ActiveDuration: durationpb.New(6250 * time.Millisecond)},
 			Conditions: []*v1alpha1.Condition{
 				{Type: v1alpha1.BudgetConditionBound, Status: "True", Reason: v1alpha1.BudgetReasonBound, Message: "Bound to task"},
-				{Type: v1alpha1.BudgetConditionWithinLimits, Status: "False", Reason: v1alpha1.BudgetReasonExhausted, Message: "Limit reached"},
+				{Type: v1alpha1.BudgetConditionWithinLimits, Status: "True", Reason: v1alpha1.BudgetReasonWarning, Message: "60% reached"},
 			},
 		},
 	}
@@ -80,14 +82,16 @@ func TestDescribeBudget(t *testing.T) {
 	got := buf.String()
 	for _, want := range []string{
 		"Name:         budget-demo",
-		"State:        Exhausted",
+		"State:        Warning",
+		"Action:       WarnOnly",
+		"Warn At:      60%, 80%",
 		"Target:       task/demo-task",
 		"Target UID:   task-uid-1",
 		"Active Duration: 10s",
-		"10.25s / 10s",
+		"6.25s / 10s",
 		"Conditions:",
 		"WithinLimits",
-		"Exhausted",
+		"Warning",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("describeBudget() missing %q:\n%s", want, got)
@@ -252,7 +256,7 @@ spec:
 	if err != nil {
 		t.Fatalf("runGet budgets: %v", err)
 	}
-	for _, want := range []string{"NAME", "USED/LIMIT", "cli-budget", "task/cli-demo-task", "Active", "0s / 30s"} {
+	for _, want := range []string{"NAME", "ACTION", "USED/LIMIT", "cli-budget", "task/cli-demo-task", "Suspend", "Active", "0s / 30s"} {
 		if !strings.Contains(listOut, want) {
 			t.Errorf("runGet budgets missing %q:\n%s", want, listOut)
 		}

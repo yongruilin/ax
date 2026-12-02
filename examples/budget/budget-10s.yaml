@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Initial 10s active-duration budget targeting budget-demo-task.
+# Initial 10s active-duration budget targeting budget-demo-task with a 60% soft warning.
 apiVersion: ax.io/v1alpha1
 kind: Budget
 metadata:
@@ -24,3 +24,4 @@ spec:
       name: budget-demo-task
   limits:
     activeDuration: "10s"
+  warnAtPercent: [60]

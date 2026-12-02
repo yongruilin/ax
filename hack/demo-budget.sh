@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# AX Core Budget API (v0.5 P0) 6-step live Kind demo.
+# AX Core Budget API (v0.5 P0) 7-step live Kind demo.
 #
 # Usage:
 #   ./hack/demo-budget.sh [flags]
@@ -58,6 +58,7 @@ NO_PORT_FORWARD=0
 
 TASK_NAME="budget-demo-task"
 BUDGET_NAME="budget-demo"
+WARNONLY_BUDGET_NAME="budget-warnonly-demo"
 UNBUDGETED_TASK_NAME="unbudgeted-demo-task"
 ATESPACE="default"
 
@@ -146,6 +147,7 @@ ax_cmd() {
 cleanup_resources() {
   if [[ -n "${AX_BIN}" && -n "${SERVER_URL}" ]]; then
     ax_cmd delete budget "${BUDGET_NAME}" >/dev/null 2>&1 || true
+    ax_cmd delete budget "${WARNONLY_BUDGET_NAME}" >/dev/null 2>&1 || true
     ax_cmd delete task "${TASK_NAME}" >/dev/null 2>&1 || true
     ax_cmd delete task "${UNBUDGETED_TASK_NAME}" >/dev/null 2>&1 || true
   fi
@@ -293,10 +295,11 @@ field_val() {
 STEPS=(
   "1. Zero-Unbudgeted-Window Attach"
   "2. Active-Only Clock & Suspend Freeze"
-  "3. Auto-Exhaustion Suspend & Event"
+  "3. Soft Warning (60%) & Auto-Exhaustion Suspend"
   "4. Fail-Closed Resume Rejection"
   "5. Top-Up Without Auto-Resume"
   "6. 0s Tighten, Unbrick, Delete Freeze & Unbudgeted Usage"
+  "7. WarnOnly Non-Blocking Exhaustion & Resume"
 )
 STATUS=()
 NOTE=()
@@ -360,10 +363,12 @@ step1() {
   t_desc="$(ax_cmd describe task "${TASK_NAME}")"
   t_yaml="$(ax_cmd get task "${TASK_NAME}")"
 
-  local t_state b_state b_target_uid
+  local t_state b_state b_action b_warn_at b_target_uid
   t_state="$(field_val "${t_desc}" "State:")"
   TASK_UID_1="$(field_val "${t_desc}" "UID:")"
   b_state="$(field_val "${b_desc}" "State:")"
+  b_action="$(field_val "${b_desc}" "Action:")"
+  b_warn_at="$(field_val "${b_desc}" "Warn At:")"
   b_target_uid="$(field_val "${b_desc}" "Target UID:")"
 
   if [[ "${t_state}" != "Suspended" ]]; then
@@ -378,6 +383,10 @@ step1() {
     mark_fail "${step}" "expected budget state Active, got ${b_state}"
     return 1
   fi
+  if [[ "${b_action}" != "Suspend" || "${b_warn_at}" != "60%" ]]; then
+    mark_fail "${step}" "expected Action=Suspend and Warn At=60%, got Action=${b_action}, Warn At=${b_warn_at}"
+    return 1
+  fi
   if [[ "${b_desc}" != *"0s / 10s"* ]]; then
     mark_fail "${step}" "expected initial budget usage '0s / 10s'"
     return 1
@@ -387,7 +396,7 @@ step1() {
     return 1
   fi
 
-  mark_pass "${step}" "pinned targetUid=${TASK_UID_1}, 0s / 10s, Task has zero budget fields"
+  mark_pass "${step}" "pinned targetUid=${TASK_UID_1}, 0s / 10s, warnAt=60%, action=Suspend, Task immutable"
 }
 
 # ------------------------------------------------------------------------------
@@ -445,18 +454,27 @@ step2() {
 }
 
 # ------------------------------------------------------------------------------
-# Step 3: Auto-Exhaustion Suspend + WithinBudget=False + ax.budget.exhausted Log
+# Step 3: Soft Warning (60%) + Auto-Exhaustion Suspend + OTLP Events
 # ------------------------------------------------------------------------------
 step3() {
   local step="${STEPS[2]}"
   banner "${step}"
+
+  local saw_warning=0 warn_desc=""
+  local pre_desc pre_state
+  pre_desc="$(ax_cmd describe budget "${BUDGET_NAME}" 2>/dev/null || true)"
+  pre_state="$(field_val "${pre_desc}" "State:")"
+  if [[ "${pre_state}" == "Warning" ]]; then
+    saw_warning=1
+    warn_desc="${pre_desc}"
+  fi
 
   if ! ax_cmd resume task "${TASK_NAME}"; then
     mark_fail "${step}" "failed to resume ${TASK_NAME} for exhaustion"
     return 1
   fi
 
-  echo "  Waiting for 10s activeDuration limit to trigger automatic suspend..."
+  echo "  Waiting for 60% soft warning (6s) and 100% auto-suspend (10s)..."
   local b_desc="" t_desc="" b_state="" t_state=""
   local deadline=$((SECONDS + 30))
   while ((SECONDS < deadline)); do
@@ -464,10 +482,15 @@ step3() {
     t_desc="$(ax_cmd describe task "${TASK_NAME}" 2>/dev/null || true)"
     b_state="$(field_val "${b_desc}" "State:")"
     t_state="$(field_val "${t_desc}" "State:")"
+    if [[ "${b_state}" == "Warning" && "${saw_warning}" -eq 0 ]]; then
+      saw_warning=1
+      warn_desc="${b_desc}"
+      echo "  Observed Budget State=Warning (Task=${t_state}; still running before 10s cliff)"
+    fi
     if [[ "${b_state}" == "Exhausted" && "${t_state}" == "Suspended" ]]; then
       break
     fi
-    sleep 1
+    sleep 0.5
   done
 
   echo ""
@@ -475,6 +498,14 @@ step3() {
   echo ""
   printf '%s\n' "${t_desc}"
 
+  if [[ "${saw_warning}" -ne 1 ]]; then
+    mark_fail "${step}" "never observed intermediate State: Warning before exhaustion"
+    return 1
+  fi
+  if ! printf '%s\n' "${warn_desc}" | grep -Eq 'WithinLimits[[:space:]]+True[[:space:]]+Warning'; then
+    mark_fail "${step}" "missing WithinLimits=True (Warning) condition during Warning state"
+    return 1
+  fi
   if [[ "${b_state}" != "Exhausted" || "${t_state}" != "Suspended" ]]; then
     mark_fail "${step}" "timed out waiting for auto-exhaustion (budget=${b_state}, task=${t_state})"
     return 1
@@ -486,30 +517,39 @@ step3() {
 
   local log_note="logs verified"
   if command -v kubectl >/dev/null 2>&1; then
-    local found_event=0 kubectl_ok=0
+    local found_warn=0 found_exhaust=0 kubectl_ok=0
     for _ in 1 2 3 4 5; do
       local server_logs
       if server_logs="$(run_kubectl -n "${AX_SYSTEM_NAMESPACE}" logs deployment/ax-server --tail=500 2>/dev/null)"; then
         kubectl_ok=1
+        if printf '%s\n' "${server_logs}" | grep -q 'ax\.budget\.warning'; then
+          found_warn=1
+        fi
         if printf '%s\n' "${server_logs}" | grep -q 'ax\.budget\.exhausted'; then
-          found_event=1
+          found_exhaust=1
+        fi
+        if [[ "${found_warn}" -eq 1 && "${found_exhaust}" -eq 1 ]]; then
           break
         fi
       fi
       sleep 1
     done
     if [[ "${kubectl_ok}" -eq 1 ]]; then
-      if [[ "${found_event}" -ne 1 ]]; then
+      if [[ "${found_warn}" -ne 1 ]]; then
+        mark_fail "${step}" "ax.budget.warning event not found in ax-server logs"
+        return 1
+      fi
+      if [[ "${found_exhaust}" -ne 1 ]]; then
         mark_fail "${step}" "ax.budget.exhausted event not found in ax-server logs"
         return 1
       fi
-      log_note="ax.budget.exhausted logged"
+      log_note="ax.budget.warning + ax.budget.exhausted logged"
     else
       log_note="kubectl logs skipped (context unreachable)"
     fi
   fi
 
-  mark_pass "${step}" "auto-suspended with WithinBudget=False (BudgetExhausted) & ${log_note}"
+  mark_pass "${step}" "Warning (60%) -> Exhausted auto-suspend with WithinBudget=False & ${log_note}"
 }
 
 # ------------------------------------------------------------------------------
@@ -707,6 +747,98 @@ step6() {
   mark_pass "${step}" "0s exhaust, unbrick, Inactive/UID isolation (${TASK_UID_1} != ${task_uid_2}), unbudgeted UsageService=${unb_eff}"
 }
 
+# ------------------------------------------------------------------------------
+# Step 7: WarnOnly Non-Blocking Exhaustion & Resume
+# ------------------------------------------------------------------------------
+step7() {
+  local step="${STEPS[6]}"
+  banner "${step}"
+
+  # Attach a 3s action=WarnOnly budget to unbudgeted-demo-task (already running ~2s from Step 6e).
+  if ! ax_cmd apply -f "${EXAMPLES_DIR}/budget-warnonly.yaml"; then
+    mark_fail "${step}" "failed to apply budget-warnonly.yaml"
+    return 1
+  fi
+
+  echo "  Waiting for 3s WarnOnly budget to reach Exhausted without suspending ${UNBUDGETED_TASK_NAME}..."
+  local b_desc="" t_desc="" b_state="" b_action="" t_state=""
+  local deadline=$((SECONDS + 20))
+  while ((SECONDS < deadline)); do
+    b_desc="$(ax_cmd describe budget "${WARNONLY_BUDGET_NAME}" 2>/dev/null || true)"
+    b_state="$(field_val "${b_desc}" "State:")"
+    if [[ "${b_state}" == "Exhausted" ]]; then
+      break
+    fi
+    sleep 0.5
+  done
+
+  t_desc="$(ax_cmd describe task "${UNBUDGETED_TASK_NAME}" 2>/dev/null || true)"
+  b_action="$(field_val "${b_desc}" "Action:")"
+  t_state="$(field_val "${t_desc}" "State:")"
+
+  echo ""
+  ax_cmd get budgets
+  echo ""
+  printf '%s\n' "${b_desc}"
+  echo ""
+  printf '%s\n' "${t_desc}"
+
+  if [[ "${b_state}" != "Exhausted" || "${b_action}" != "WarnOnly" ]]; then
+    mark_fail "${step}" "expected WarnOnly budget Exhausted, got state=${b_state}, action=${b_action}"
+    return 1
+  fi
+  if [[ "${t_state}" != "Running" ]]; then
+    mark_fail "${step}" "WarnOnly unexpectedly changed task state to ${t_state} (must remain Running)"
+    return 1
+  fi
+  if printf '%s\n' "${t_desc}" | grep -q 'WithinBudget'; then
+    mark_fail "${step}" "WarnOnly unexpectedly set WithinBudget condition on task"
+    return 1
+  fi
+
+  # Prove ResumeTask is NOT blocked by an Exhausted WarnOnly budget.
+  if ! ax_cmd suspend task "${UNBUDGETED_TASK_NAME}"; then
+    mark_fail "${step}" "failed to suspend ${UNBUDGETED_TASK_NAME} for WarnOnly resume test"
+    return 1
+  fi
+  if ! ax_cmd resume task "${UNBUDGETED_TASK_NAME}"; then
+    mark_fail "${step}" "ax resume was unexpectedly blocked by Exhausted WarnOnly budget"
+    return 1
+  fi
+  t_state="$(field_val "$(ax_cmd describe task "${UNBUDGETED_TASK_NAME}")" "State:")"
+  if [[ "${t_state}" != "Running" ]]; then
+    mark_fail "${step}" "expected Running after WarnOnly suspend+resume, got ${t_state}"
+    return 1
+  fi
+
+  local log_note="logs verified"
+  if command -v kubectl >/dev/null 2>&1; then
+    local found_wo=0 kubectl_ok=0
+    for _ in 1 2 3 4 5; do
+      local server_logs
+      if server_logs="$(run_kubectl -n "${AX_SYSTEM_NAMESPACE}" logs deployment/ax-server --tail=500 2>/dev/null)"; then
+        kubectl_ok=1
+        if printf '%s\n' "${server_logs}" | grep -E 'ax\.budget\.exhausted.*WarnOnly|WarnOnly.*ax\.budget\.exhausted' >/dev/null 2>&1; then
+          found_wo=1
+          break
+        fi
+      fi
+      sleep 1
+    done
+    if [[ "${kubectl_ok}" -eq 1 ]]; then
+      if [[ "${found_wo}" -ne 1 ]]; then
+        mark_fail "${step}" "ax.budget.exhausted with WarnOnly action not found in ax-server logs"
+        return 1
+      fi
+      log_note="ax.budget.exhausted(WarnOnly) logged"
+    else
+      log_note="kubectl logs skipped (context unreachable)"
+    fi
+  fi
+
+  mark_pass "${step}" "WarnOnly Exhausted kept task Running, suspend+resume succeeded, ${log_note}"
+}
+
 overall_rc=0
 step1 || overall_rc=1
 if [[ "${overall_rc}" -eq 0 ]]; then step2 || overall_rc=1; else mark_fail "${STEPS[1]}" "skipped due to earlier failure"; fi
@@ -714,13 +846,14 @@ if [[ "${overall_rc}" -eq 0 ]]; then step3 || overall_rc=1; else mark_fail "${ST
 if [[ "${overall_rc}" -eq 0 ]]; then step4 || overall_rc=1; else mark_fail "${STEPS[3]}" "skipped due to earlier failure"; fi
 if [[ "${overall_rc}" -eq 0 ]]; then step5 || overall_rc=1; else mark_fail "${STEPS[4]}" "skipped due to earlier failure"; fi
 if [[ "${overall_rc}" -eq 0 ]]; then step6 || overall_rc=1; else mark_fail "${STEPS[5]}" "skipped due to earlier failure"; fi
+if [[ "${overall_rc}" -eq 0 ]]; then step7 || overall_rc=1; else mark_fail "${STEPS[6]}" "skipped due to earlier failure"; fi
 
 elapsed=$((SECONDS - STARTED_AT))
 echo ""
 echo "================================================================================"
 echo "  AX Core Budget API (v0.5 P0) Demo Scoreboard (${elapsed}s)"
 echo "================================================================================"
-for i in 0 1 2 3 4 5; do
+for i in 0 1 2 3 4 5 6; do
   idx=$((i + 1))
   printf '  %-10s %-56s %s\n' "${STATUS[idx]:-🔴 FAIL}" "${STEPS[i]}" "${NOTE[idx]:-}"
 done

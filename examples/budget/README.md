@@ -5,12 +5,13 @@ These manifests exercise the AX Core Budget API (`Budget` resource + `UsageServi
 | File | Purpose |
 |---|---|
 | `task.yaml` | Immutable `Task` (`budget-demo-task`) with zero budget fields |
-| `budget-10s.yaml` | Initial `Budget` (`budget-demo`) with `activeDuration: "10s"` |
-| `budget-topup-30s.yaml` | Raises `activeDuration` to `"30s"` (clears `Exhausted` without auto-resuming) |
+| `budget-10s.yaml` | Initial `Budget` (`budget-demo`) with `activeDuration: "10s"` and `warnAtPercent: [60]` |
+| `budget-topup-30s.yaml` | Raises `activeDuration` to `"30s"` with `warnAtPercent: [80]` (clears `Exhausted` without auto-resuming) |
 | `budget-0s.yaml` | Sets `activeDuration: "0s"` (revoked/zero budget, immediately exhausts & suspends) |
+| `budget-warnonly.yaml` | Non-blocking `action: WarnOnly` budget (`activeDuration: "3s"`, `warnAtPercent: [50]`) on `unbudgeted-demo-task` |
 | `unbudgeted-task.yaml` | `Task` (`unbudgeted-demo-task`) with no budget, proving policy-agnostic `UsageService` tracking |
 
-## Quickstart (automated 6-step Kind demo)
+## Quickstart (automated 7-step Kind demo)
 
 Run against a running Kind cluster (defaults to context `kind-ax-e2e`):
 
