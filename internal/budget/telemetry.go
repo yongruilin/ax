@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/ax/internal/axattr"
 	"github.com/google/ax/internal/telemetry"
+	"github.com/google/ax/internal/usage"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -33,11 +34,16 @@ const (
 
 	// DimensionActiveDuration is the bounded metric/event label value for
 	// active_duration budgets.
-	DimensionActiveDuration = "active_duration"
+	DimensionActiveDuration = usage.DimensionActiveDuration
 )
 
 // Structured OTLP events emitted by budget enforcement and mutations.
 var (
+	EventBudgetWarning = telemetry.Event{
+		Name:     "ax.budget.warning",
+		Body:     "budget warning threshold reached",
+		Severity: log.SeverityWarn,
+	}
 	EventBudgetExhausted = telemetry.Event{
 		Name:     "ax.budget.exhausted",
 		Body:     "budget exhausted",
@@ -59,6 +65,7 @@ var (
 // enforcement. High-cardinality identity labels (atespace, budget, task, actor)
 // MUST NEVER be attached to these instruments.
 type budgetMetrics struct {
+	warnings          metric.Int64Counter
 	exhaustions       metric.Int64Counter
 	reSuspends        metric.Int64Counter
 	enforcementErrors metric.Int64Counter
@@ -70,6 +77,11 @@ func newBudgetMetrics(mp metric.MeterProvider) *budgetMetrics {
 		mp = otel.GetMeterProvider()
 	}
 	m := mp.Meter(meterScope)
+	warnings, _ := m.Int64Counter(
+		"ax.budget.warnings",
+		metric.WithDescription("Total number of budget warning thresholds triggered"),
+		metric.WithUnit("{warning}"),
+	)
 	exhaustions, _ := m.Int64Counter(
 		"ax.budget.exhaustions",
 		metric.WithDescription("Total number of budget exhaustions enforced"),
@@ -91,6 +103,7 @@ func newBudgetMetrics(mp metric.MeterProvider) *budgetMetrics {
 		metric.WithUnit("s"),
 	)
 	return &budgetMetrics{
+		warnings:          warnings,
 		exhaustions:       exhaustions,
 		reSuspends:        reSuspends,
 		enforcementErrors: enforcementErrors,
@@ -98,11 +111,21 @@ func newBudgetMetrics(mp metric.MeterProvider) *budgetMetrics {
 	}
 }
 
-func (m *budgetMetrics) recordExhaustion(ctx context.Context, dimension string) {
+func (m *budgetMetrics) recordWarning(ctx context.Context, dimension string) {
+	if m == nil || m.warnings == nil {
+		return
+	}
+	m.warnings.Add(ctx, 1, metric.WithAttributes(attribute.String("dimension", dimension)))
+}
+
+func (m *budgetMetrics) recordExhaustion(ctx context.Context, dimension, action string) {
 	if m == nil || m.exhaustions == nil {
 		return
 	}
-	m.exhaustions.Add(ctx, 1, metric.WithAttributes(attribute.String("dimension", dimension)))
+	m.exhaustions.Add(ctx, 1, metric.WithAttributes(
+		attribute.String("dimension", dimension),
+		attribute.String("action", action),
+	))
 }
 
 func (m *budgetMetrics) recordReSuspend(ctx context.Context, dimension string) {
@@ -140,6 +163,7 @@ func budgetEventAttrs(b *v1alpha1.Budget, actorUID string) []slog.Attr {
 		slog.String(string(axattr.BudgetName), b.GetMetadata().GetName()),
 		slog.String(string(axattr.BudgetUID), b.GetMetadata().GetUid()),
 		slog.String(string(axattr.BudgetDimension), DimensionActiveDuration),
+		slog.String(string(axattr.BudgetAction), v1alpha1.EffectiveBudgetAction(b)),
 		slog.String(string(axattr.BudgetTargetKind), targetKind),
 		slog.String(string(axattr.BudgetTargetName), targetName),
 		slog.String(string(axattr.BudgetTargetUID), b.GetStatus().GetTargetUid()),
@@ -148,6 +172,15 @@ func budgetEventAttrs(b *v1alpha1.Budget, actorUID string) []slog.Attr {
 		attrs = append(attrs, slog.String(string(axattr.ActorUID), actorUID))
 	}
 	return attrs
+}
+
+func emitBudgetWarning(ctx context.Context, b *v1alpha1.Budget, actorUID string, thresholdPercent int32, limit, usage time.Duration) {
+	attrs := append(budgetEventAttrs(b, actorUID),
+		slog.Int("threshold_percent", int(thresholdPercent)),
+		slog.Int64("limit_ms", limit.Milliseconds()),
+		slog.Int64("usage_ms", usage.Milliseconds()),
+	)
+	telemetry.Emit(ctx, EventBudgetWarning, attrs...)
 }
 
 func emitBudgetExhausted(ctx context.Context, b *v1alpha1.Budget, actorUID string, limit, usage time.Duration) {

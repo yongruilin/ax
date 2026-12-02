@@ -70,19 +70,28 @@ BEGIN
 END $$;
 
 CREATE TABLE IF NOT EXISTS budgets (
-    atespace        text        NOT NULL,
-    name            text        NOT NULL,
-    target_kind     text        NOT NULL,
-    target_value    text        NOT NULL,
-    target_uid      text        NOT NULL DEFAULT '',
-    state           text        NOT NULL DEFAULT 'ACTIVE',
-    limit_active_ms bigint,
-    version         bigint      NOT NULL DEFAULT 1,
-    claim_until     timestamptz,
-    data            jsonb       NOT NULL,
-    saved_at        timestamptz NOT NULL,
+    atespace          text        NOT NULL,
+    name              text        NOT NULL,
+    target_kind       text        NOT NULL,
+    target_value      text        NOT NULL,
+    target_uid        text        NOT NULL DEFAULT '',
+    state             text        NOT NULL DEFAULT 'ACTIVE',
+    limit_active_ms   bigint,
+    warned_percent    integer     NOT NULL DEFAULT 0,
+    next_threshold_ms bigint,
+    version           bigint      NOT NULL DEFAULT 1,
+    claim_until       timestamptz,
+    data              jsonb       NOT NULL,
+    saved_at          timestamptz NOT NULL,
     PRIMARY KEY (atespace, name)
 );
+ALTER TABLE budgets ADD COLUMN IF NOT EXISTS warned_percent integer NOT NULL DEFAULT 0;
+ALTER TABLE budgets ADD COLUMN IF NOT EXISTS next_threshold_ms bigint;
+UPDATE budgets
+SET next_threshold_ms = limit_active_ms
+WHERE next_threshold_ms IS NULL
+  AND limit_active_ms IS NOT NULL
+  AND state IN ('ACTIVE', 'WARNING');
 CREATE INDEX IF NOT EXISTS budgets_atespace_saved_at_idx
     ON budgets (atespace, saved_at DESC, name);
 CREATE UNIQUE INDEX IF NOT EXISTS budgets_task_unpinned_uniq
@@ -96,20 +105,41 @@ CREATE INDEX IF NOT EXISTS budgets_target_lookup_idx
     WHERE state <> 'INACTIVE';
 
 CREATE TABLE IF NOT EXISTS actor_active_windows (
-    atespace                text        NOT NULL,
-    actor_uid               text        NOT NULL,
-    task_name               text        NOT NULL,
-    task_uid                text        NOT NULL,
-    session_id              text        NOT NULL DEFAULT '',
-    accumulated_active_ms   bigint      NOT NULL DEFAULT 0,
-    active_since            timestamptz,
-    projected_exhaustion_at timestamptz,
-    updated_at              timestamptz NOT NULL,
+    atespace              text        NOT NULL,
+    actor_uid             text        NOT NULL,
+    task_name             text        NOT NULL,
+    task_uid              text        NOT NULL,
+    session_id            text        NOT NULL DEFAULT '',
+    accumulated_active_ms bigint      NOT NULL DEFAULT 0,
+    active_since          timestamptz,
+    next_trigger_at       timestamptz,
+    updated_at            timestamptz NOT NULL,
     PRIMARY KEY (atespace, actor_uid)
 );
-CREATE INDEX IF NOT EXISTS actor_active_windows_expiry_idx
-    ON actor_active_windows (projected_exhaustion_at)
-    WHERE active_since IS NOT NULL AND projected_exhaustion_at IS NOT NULL;
+-- Pre-release in-place upgrade from projected_exhaustion_at -> next_trigger_at.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM pg_attribute
+        WHERE attrelid = 'actor_active_windows'::regclass
+          AND attname = 'projected_exhaustion_at'
+          AND NOT attisdropped
+    ) AND NOT EXISTS (
+        SELECT 1
+        FROM pg_attribute
+        WHERE attrelid = 'actor_active_windows'::regclass
+          AND attname = 'next_trigger_at'
+          AND NOT attisdropped
+    ) THEN
+        ALTER TABLE actor_active_windows RENAME COLUMN projected_exhaustion_at TO next_trigger_at;
+    END IF;
+END $$;
+ALTER TABLE actor_active_windows ADD COLUMN IF NOT EXISTS next_trigger_at timestamptz;
+DROP INDEX IF EXISTS actor_active_windows_expiry_idx;
+CREATE INDEX IF NOT EXISTS actor_active_windows_trigger_idx
+    ON actor_active_windows (next_trigger_at)
+    WHERE active_since IS NOT NULL AND next_trigger_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS actor_active_windows_open_idx
     ON actor_active_windows (atespace, task_name)
     WHERE active_since IS NOT NULL;

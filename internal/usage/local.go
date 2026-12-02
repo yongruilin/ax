@@ -75,3 +75,8 @@ func (c *LocalCollector) BatchGetUsage(ctx context.Context, keys []*v1alpha1.Usa
 	}
 	return out, nil
 }
+
+// SupportsDimension reports that LocalCollector supports active_duration only.
+func (c *LocalCollector) SupportsDimension(dimension string) bool {
+	return dimension == DimensionActiveDuration
+}

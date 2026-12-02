@@ -88,3 +88,8 @@ func (c *RemoteCollector) BatchGetUsage(ctx context.Context, keys []*v1alpha1.Us
 	}
 	return resp.GetUsages(), nil
 }
+
+// SupportsDimension reports that v0.5 RemoteCollector supports active_duration.
+func (c *RemoteCollector) SupportsDimension(dimension string) bool {
+	return dimension == DimensionActiveDuration
+}

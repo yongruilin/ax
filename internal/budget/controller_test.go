@@ -605,3 +605,205 @@ func TestController_RecentlyExhaustedCapAndCASConflict(t *testing.T) {
 		t.Fatalf("stale ExhaustBudgetLocked err = %v, want store.ErrVersionMismatch", err)
 	}
 }
+
+func TestController_SoftWarningMultiThresholdAndEdgeTrigger(t *testing.T) {
+	ctx := t.Context()
+	logs := captureLogs(t)
+	clk := newFakeClock(time.Date(2026, 12, 2, 11, 0, 0, 0, time.UTC))
+	st := memory.NewStoreWithClock(clk.Now)
+	locker := lock.NewMemoryLocker()
+	actors := newFakeActorClient()
+	holder := &recordingHolder{}
+
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+
+	if _, err := st.SaveTaskAndPinBudgets(ctx, &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Atespace: "default", Name: "task-w", Uid: "uid-w"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	actors.SetActor("default", "task-w", "actor-w", ateapipb.ActorState_ACTOR_STATE_RUNNING)
+	if _, _, err := st.CreateBudgetAndPin(ctx, &v1alpha1.Budget{
+		Metadata: &v1alpha1.ObjectMeta{Atespace: "default", Name: "b-w", Uid: "b-uid-w"},
+		Spec: &v1alpha1.BudgetSpec{
+			Target:        &v1alpha1.BudgetTarget{Task: &v1alpha1.TaskTarget{Name: "task-w"}},
+			Limits:        &v1alpha1.BudgetLimits{ActiveDuration: durationpb.New(10 * time.Second)},
+			WarnAtPercent: []int32{80, 50},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.OpenActiveWindow(ctx, "default", "actor-w", "task-w", "uid-w", "sess-w"); err != nil {
+		t.Fatal(err)
+	}
+
+	ctrl := budget.NewController(st, locker, usage.NewLocalCollector(st), actors, budget.Options{
+		ExpiryInterval:    15 * time.Millisecond,
+		ReconcileInterval: time.Hour,
+		Holder:            holder,
+		MeterProvider:     mp,
+		Clock:             clk.Now,
+	})
+	ctrl.Start(ctx)
+	t.Cleanup(func() { _ = ctrl.Shutdown(context.Background()) })
+
+	// 1. Advance to 5.5s -> triggers 50% warning; actor keeps running, window stays open.
+	clk.Advance(5500 * time.Millisecond)
+	ctrl.TriggerExpiry()
+	waitUntil(t, 2*time.Second, func() bool {
+		b, err := st.GetBudget(ctx, "default", "b-w")
+		return err == nil &&
+			b.GetStatus().GetState() == v1alpha1.BudgetState_BUDGET_STATE_WARNING &&
+			strings.Contains(logs.String(), `"threshold_percent":50`)
+	}, "50% warning transition and event")
+
+	if actors.ActorState("default", "task-w") != ateapipb.ActorState_ACTOR_STATE_RUNNING {
+		t.Fatalf("actor should remain RUNNING on Warning")
+	}
+	bWarn, err := st.GetBudget(ctx, "default", "b-w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotWarnCond bool
+	for _, c := range bWarn.GetStatus().GetConditions() {
+		if c.GetType() == v1alpha1.BudgetConditionWithinLimits && c.GetStatus() == "True" && c.GetReason() == v1alpha1.BudgetReasonWarning {
+			gotWarnCond = true
+		}
+	}
+	if !gotWarnCond {
+		t.Fatalf("expected WithinLimits=True/Warning condition, got %+v", bWarn.GetStatus().GetConditions())
+	}
+
+	// 2. Advance to 6.5s (still below 80%): edge-triggered -> NO second 50% warning event.
+	clk.Advance(1 * time.Second)
+	ctrl.TriggerExpiry()
+	time.Sleep(50 * time.Millisecond)
+	if count := strings.Count(logs.String(), `"event":"ax.budget.warning"`); count != 1 {
+		t.Fatalf("expected exactly 1 warning event at 6.5s, got %d:\n%s", count, logs.String())
+	}
+
+	// 3. Advance to 8.5s -> triggers 80% warning.
+	clk.Advance(2 * time.Second)
+	ctrl.TriggerExpiry()
+	waitUntil(t, 2*time.Second, func() bool {
+		return strings.Contains(logs.String(), `"threshold_percent":80`)
+	}, "80% warning event")
+	if count := strings.Count(logs.String(), `"event":"ax.budget.warning"`); count != 2 {
+		t.Fatalf("expected 2 warning events after 80%%, got %d", count)
+	}
+
+	// 4. Advance to 10.5s -> exhausts and suspends.
+	clk.Advance(2 * time.Second)
+	ctrl.TriggerExpiry()
+	waitUntil(t, 2*time.Second, func() bool {
+		b, err := st.GetBudget(ctx, "default", "b-w")
+		return err == nil &&
+			b.GetStatus().GetState() == v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED &&
+			strings.Contains(logs.String(), `"event":"ax.budget.exhausted"`)
+	}, "exhaustion at 10.5s")
+	if actors.ActorState("default", "task-w") != ateapipb.ActorState_ACTOR_STATE_SUSPENDED {
+		t.Fatalf("actor should be SUSPENDED after 100%% limit")
+	}
+
+	// Verify low-cardinality ax.budget.warnings metric recorded 2 warnings.
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(ctx, &rm); err != nil {
+		t.Fatal(err)
+	}
+	var gotWarnMetric int64
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name == "ax.budget.warnings" {
+				if sum, ok := m.Data.(metricdata.Sum[int64]); ok && len(sum.DataPoints) > 0 {
+					gotWarnMetric = sum.DataPoints[0].Value
+				}
+			}
+		}
+	}
+	if gotWarnMetric != 2 {
+		t.Fatalf("ax.budget.warnings = %d, want 2", gotWarnMetric)
+	}
+}
+
+func TestController_WarnOnlyExhaustionNonBlockingAndNoSpin(t *testing.T) {
+	ctx := t.Context()
+	logs := captureLogs(t)
+	clk := newFakeClock(time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC))
+	st := memory.NewStoreWithClock(clk.Now)
+	locker := lock.NewMemoryLocker()
+	actors := newFakeActorClient()
+	holder := &recordingHolder{}
+
+	if _, err := st.SaveTaskAndPinBudgets(ctx, &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Atespace: "default", Name: "task-wo", Uid: "uid-wo"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	actors.SetActor("default", "task-wo", "actor-wo", ateapipb.ActorState_ACTOR_STATE_RUNNING)
+	if _, _, err := st.CreateBudgetAndPin(ctx, &v1alpha1.Budget{
+		Metadata: &v1alpha1.ObjectMeta{Atespace: "default", Name: "b-wo", Uid: "b-uid-wo"},
+		Spec: &v1alpha1.BudgetSpec{
+			Target: &v1alpha1.BudgetTarget{Task: &v1alpha1.TaskTarget{Name: "task-wo"}},
+			Limits: &v1alpha1.BudgetLimits{ActiveDuration: durationpb.New(5 * time.Second)},
+			Action: v1alpha1.BudgetActionWarnOnly,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.OpenActiveWindow(ctx, "default", "actor-wo", "task-wo", "uid-wo", "sess-wo"); err != nil {
+		t.Fatal(err)
+	}
+
+	ctrl := budget.NewController(st, locker, usage.NewLocalCollector(st), actors, budget.Options{
+		ExpiryInterval:    15 * time.Millisecond,
+		ReconcileInterval: 20 * time.Millisecond,
+		Holder:            holder,
+		Clock:             clk.Now,
+	})
+	ctrl.Start(ctx)
+	t.Cleanup(func() { _ = ctrl.Shutdown(context.Background()) })
+
+	clk.Advance(6 * time.Second)
+	ctrl.TriggerExpiry()
+	waitUntil(t, 2*time.Second, func() bool {
+		b, err := st.GetBudget(ctx, "default", "b-wo")
+		return err == nil &&
+			b.GetStatus().GetState() == v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED &&
+			strings.Contains(logs.String(), `"event":"ax.budget.exhausted"`)
+	}, "WarnOnly budget to become EXHAUSTED")
+
+	// Let several expiry + reconcile ticks pass to prove zero re-suspend and zero re-claim spin.
+	clk.Advance(10 * time.Second)
+	time.Sleep(80 * time.Millisecond)
+
+	if actors.ActorState("default", "task-wo") != ateapipb.ActorState_ACTOR_STATE_RUNNING {
+		t.Fatalf("WarnOnly actor must remain RUNNING, got %v", actors.ActorState("default", "task-wo"))
+	}
+	if actors.SuspendCount() != 0 {
+		t.Fatalf("WarnOnly must never call SuspendActor, got %d calls", actors.SuspendCount())
+	}
+	if len(holder.Calls()) != 0 {
+		t.Fatalf("WarnOnly must never call ActorHolder, got %+v", holder.Calls())
+	}
+	openWins, err := st.ListOpenActiveWindows(ctx)
+	if err != nil || len(openWins) != 1 || openWins[0].NextTriggerAt != nil {
+		t.Fatalf("WarnOnly must keep active window open with NextTriggerAt=nil, got %+v, %v", openWins, err)
+	}
+	gotTask, err := st.GetTask(ctx, "default", "task-wo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range gotTask.GetStatus().GetConditions() {
+		if c.GetType() == v1alpha1.ConditionWithinBudget {
+			t.Fatalf("WarnOnly must not set WithinBudget condition on task: %+v", c)
+		}
+	}
+	if count := strings.Count(logs.String(), `"event":"ax.budget.exhausted"`); count != 1 {
+		t.Fatalf("expected exactly 1 ax.budget.exhausted event (no spin), got %d", count)
+	}
+	if !strings.Contains(logs.String(), `"ax.budget.action":"WarnOnly"`) {
+		t.Fatalf("expected ax.budget.action=WarnOnly in logs, got:\n%s", logs.String())
+	}
+}

@@ -34,26 +34,97 @@ var (
 // ActiveWindow records a Substrate actor's cumulative active execution time
 // and current open active interval (when ActiveSince != nil).
 type ActiveWindow struct {
-	Atespace              string
-	ActorUID              string
-	TaskName              string
-	TaskUID               string
-	SessionID             string
-	AccumulatedActiveMs   int64
-	ActiveSince           *time.Time
-	ProjectedExhaustionAt *time.Time
-	UpdatedAt             time.Time
+	Atespace            string
+	ActorUID            string
+	TaskName            string
+	TaskUID             string
+	SessionID           string
+	AccumulatedActiveMs int64
+	ActiveSince         *time.Time
+	NextTriggerAt       *time.Time
+	UpdatedAt           time.Time
 }
 
-// DueBudget identifies an ACTIVE bound budget claimed for exhaustion enforcement.
+// DueBudget identifies an ACTIVE or WARNING bound budget claimed for warning
+// or exhaustion evaluation.
 type DueBudget struct {
-	Atespace      string
-	BudgetName    string
-	BudgetVersion int64
-	TaskName      string
-	TaskUID       string
-	ActorUID      string
-	LimitActiveMs int64
+	Atespace        string
+	BudgetName      string
+	BudgetVersion   int64
+	BudgetState     v1alpha1.BudgetState
+	WarnedPercent   int32
+	TaskName        string
+	TaskUID         string
+	ActorUID        string
+	LimitActiveMs   int64
+	NextThresholdMs int64
+}
+
+// WarnThresholdMs returns the millisecond threshold for percent (in [1, 99])
+// of limitMs using ceiling division, clamped to at least 1ms for positive limits.
+func WarnThresholdMs(limitMs int64, percent int32) int64 {
+	if limitMs <= 0 || percent <= 0 {
+		return 0
+	}
+	ms := (limitMs*int64(percent) + 99) / 100
+	if ms < 1 {
+		return 1
+	}
+	return ms
+}
+
+// HighestCrossedWarnPercent returns the highest configured warning percentage
+// in warnAt that usageMs has reached while strictly below limitMs. Returns 0 if
+// limitMs <= 0, usageMs >= limitMs, or no threshold has been crossed.
+func HighestCrossedWarnPercent(warnAt []int32, limitMs, usageMs int64) int32 {
+	if limitMs <= 0 || usageMs < 0 || usageMs >= limitMs {
+		return 0
+	}
+	var highest int32
+	for _, p := range warnAt {
+		if p < 1 || p > 99 {
+			continue
+		}
+		thresh := WarnThresholdMs(limitMs, p)
+		if thresh < limitMs && usageMs >= thresh && p > highest {
+			highest = p
+		}
+	}
+	return highest
+}
+
+// ComputeNextThresholdMs returns the next active-duration threshold in
+// milliseconds (either the smallest unfired warn threshold strictly below the
+// limit, or the limit itself) for ACTIVE/WARNING budgets, or nil for EXHAUSTED
+// or INACTIVE budgets.
+func ComputeNextThresholdMs(b *v1alpha1.Budget, warnedPercent int32) *int64 {
+	if b == nil {
+		return nil
+	}
+	st := b.GetStatus().GetState()
+	if st != v1alpha1.BudgetState_BUDGET_STATE_ACTIVE && st != v1alpha1.BudgetState_BUDGET_STATE_WARNING {
+		return nil
+	}
+	limPb := b.GetSpec().GetLimits().GetActiveDuration()
+	if limPb == nil {
+		return nil
+	}
+	limitMs := limPb.AsDuration().Milliseconds()
+	if limitMs <= 0 {
+		zero := int64(0)
+		return &zero
+	}
+	next := limitMs
+	for _, p := range b.GetSpec().GetWarnAtPercent() {
+		if p < 1 || p > 99 || p <= warnedPercent {
+			continue
+		}
+		wMs := WarnThresholdMs(limitMs, p)
+		if wMs < next {
+			next = wMs
+		}
+	}
+	return &next
 }
 
 // UpsertCondition updates the condition matching cond.Type in place or appends
@@ -127,23 +198,35 @@ type Store interface {
 	// Budgets
 	CreateBudgetAndPin(ctx context.Context, budget *v1alpha1.Budget) (created *v1alpha1.Budget, boundTask *v1alpha1.Task, err error)
 	GetBudget(ctx context.Context, atespace, name string) (*v1alpha1.Budget, error)
+	// GetBudgetWarnedPercent returns the internal highest warning percentage
+	// watermark persisted for the budget (0..100).
+	GetBudgetWarnedPercent(ctx context.Context, atespace, name string) (int32, error)
 	ListBudgets(ctx context.Context, atespace string, limit, offset int64) ([]*v1alpha1.Budget, error)
 	// ListBudgetsForTask returns all non-INACTIVE budgets governing (taskName, taskUID),
 	// sorted by (atespace, name) ascending.
 	ListBudgetsForTask(ctx context.Context, atespace, taskName, taskUID string) ([]*v1alpha1.Budget, error)
-	// UpdateBudget updates budget with optional CAS (expectedVersion > 0), bumps
-	// status.version, clears claim_until, and recomputes projected_exhaustion_at.
-	UpdateBudget(ctx context.Context, budget *v1alpha1.Budget, expectedVersion int64) (*v1alpha1.Budget, error)
-	// MarkBudgetExhaustedCAS atomically verifies version, closes the active
-	// window, marks the budget EXHAUSTED with snapshotted usage and budgetCond,
-	// bumps version, and upserts taskCond on the task.
-	MarkBudgetExhaustedCAS(ctx context.Context, atespace, budgetName string, expectedVersion int64, taskName, actorUID string, taskCond, budgetCond *v1alpha1.Condition) (*v1alpha1.Budget, error)
+	// UpdateBudget updates budget with optional CAS (expectedVersion > 0),
+	// persists warnedPercent, bumps status.version, clears claim_until, and
+	// recomputes next_threshold_ms / next_trigger_at.
+	UpdateBudget(ctx context.Context, budget *v1alpha1.Budget, expectedVersion int64, warnedPercent int32) (*v1alpha1.Budget, error)
+	// MarkBudgetWarnedCAS atomically verifies version, state IN (ACTIVE, WARNING),
+	// and warnedPercent > current warned_percent, updates the budget to WARNING
+	// with snapshotted usage and budgetCond, advances next_threshold_ms and
+	// next_trigger_at without closing any active window, and bumps version.
+	MarkBudgetWarnedCAS(ctx context.Context, atespace, budgetName string, expectedVersion int64, warnedPercent int32, usage time.Duration, budgetCond *v1alpha1.Condition) (*v1alpha1.Budget, error)
+	// MarkBudgetExhaustedCAS atomically verifies version (allowing ACTIVE,
+	// WARNING, or EXHAUSTED, rejecting INACTIVE), closes the active window iff
+	// closeWindow is true (otherwise snapshots live usage and recomputes
+	// next_trigger_at while keeping the window open), marks the budget EXHAUSTED
+	// with warned_percent=100, next_threshold_ms=NULL, and budgetCond, bumps
+	// version, and upserts taskCond on the task when non-nil.
+	MarkBudgetExhaustedCAS(ctx context.Context, atespace, budgetName string, expectedVersion int64, taskName, actorUID string, closeWindow bool, taskCond, budgetCond *v1alpha1.Condition) (*v1alpha1.Budget, error)
 	// FreezeTaskBudgetsOnDelete atomically closes any active window for the task,
 	// snapshots final usage, marks governing budgets INACTIVE with TargetDeleted,
 	// and preserves target_uid even if actorUID is empty.
 	FreezeTaskBudgetsOnDelete(ctx context.Context, atespace, taskName, taskUID, actorUID string) ([]*v1alpha1.Budget, error)
 	// DeleteBudget removes a budget, returning ErrNotFound if missing, and
-	// recomputes or clears projected_exhaustion_at on any open window.
+	// recomputes or clears next_trigger_at on any open window.
 	DeleteBudget(ctx context.Context, atespace, name string) error
 
 	// Policy-agnostic active-duration tracking (actor_active_windows)

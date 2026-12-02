@@ -67,6 +67,42 @@ func ValidateCustom_BudgetSpec_Limits(_ context.Context, _ operation.Operation, 
 	return nil
 }
 
+// ValidateCustom_BudgetSpec_WarnAtPercent validates that each warning threshold
+// percentage is in [1, 99] and contains no duplicates.
+func ValidateCustom_BudgetSpec_WarnAtPercent(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ []int32) field.ErrorList {
+	var errs field.ErrorList
+	seen := make(map[int32]struct{}, len(value))
+	for i, p := range value {
+		if p < 1 || p > 99 {
+			errs = append(errs, field.Invalid(fldPath.Index(i), p, "must be between 1 and 99"))
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			errs = append(errs, field.Duplicate(fldPath.Index(i), p))
+			continue
+		}
+		seen[p] = struct{}{}
+	}
+	return errs
+}
+
+// ValidateCustom_BudgetSpec_Action validates that spec.action is empty (default
+// "Suspend"), "Suspend", or "WarnOnly".
+func ValidateCustom_BudgetSpec_Action(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *string) field.ErrorList {
+	if value == nil || *value == "" {
+		return nil
+	}
+	switch *value {
+	case v1alpha1.BudgetActionSuspend, v1alpha1.BudgetActionWarnOnly:
+		return nil
+	default:
+		return field.ErrorList{field.NotSupported(fldPath, *value, []string{
+			v1alpha1.BudgetActionSuspend,
+			v1alpha1.BudgetActionWarnOnly,
+		})}
+	}
+}
+
 // ValidateCustom_BudgetLimits_ActiveDuration validates that active_duration is
 // a valid protobuf Duration in [0s, 8760h]. 0s is valid (revoked/zero budget).
 func ValidateCustom_BudgetLimits_ActiveDuration(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ *durationpb.Duration) field.ErrorList {

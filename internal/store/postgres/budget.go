@@ -51,6 +51,8 @@ func acquireTaskBindLock(ctx context.Context, tx pgx.Tx, atespace, taskName stri
 
 func budgetStateToDB(st v1alpha1.BudgetState) string {
 	switch st {
+	case v1alpha1.BudgetState_BUDGET_STATE_WARNING:
+		return "WARNING"
 	case v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED:
 		return "EXHAUSTED"
 	case v1alpha1.BudgetState_BUDGET_STATE_INACTIVE:
@@ -58,6 +60,31 @@ func budgetStateToDB(st v1alpha1.BudgetState) string {
 	default:
 		return "ACTIVE"
 	}
+}
+
+func budgetStateFromDB(st string) v1alpha1.BudgetState {
+	switch st {
+	case "WARNING":
+		return v1alpha1.BudgetState_BUDGET_STATE_WARNING
+	case "EXHAUSTED":
+		return v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED
+	case "INACTIVE":
+		return v1alpha1.BudgetState_BUDGET_STATE_INACTIVE
+	case "ACTIVE":
+		return v1alpha1.BudgetState_BUDGET_STATE_ACTIVE
+	default:
+		return v1alpha1.BudgetState_BUDGET_STATE_UNSPECIFIED
+	}
+}
+
+func clampWarnedPercent(p int32) int32 {
+	if p < 0 {
+		return 0
+	}
+	if p > 100 {
+		return 100
+	}
+	return p
 }
 
 func budgetTargetInfo(b *v1alpha1.Budget) (kind, value, specUID string, err error) {
@@ -216,7 +243,7 @@ func (s *Store) SaveTaskAndPinBudgets(ctx context.Context, task *v1alpha1.Task) 
 		}
 
 		if len(pinned) > 0 {
-			if err := recomputeProjectedExhaustionTx(ctx, tx, atespace, taskUID); err != nil {
+			if err := recomputeNextTriggerTx(ctx, tx, atespace, taskUID); err != nil {
 				return err
 			}
 		}
@@ -407,6 +434,8 @@ func (s *Store) CreateBudgetAndPin(ctx context.Context, budget *v1alpha1.Budget)
 			Version: 1,
 		}
 
+		nextThreshMs := store.ComputeNextThresholdMs(cp, 0)
+
 		encoded, err := protojson.Marshal(cp)
 		if err != nil {
 			return fmt.Errorf("marshaling budget: %w", err)
@@ -415,10 +444,11 @@ func (s *Store) CreateBudgetAndPin(ctx context.Context, budget *v1alpha1.Budget)
 		_, err = tx.Exec(ctx, `
 			INSERT INTO budgets (
 				atespace, name, target_kind, target_value, target_uid,
-				state, limit_active_ms, version, claim_until, data, saved_at
+				state, limit_active_ms, warned_percent, next_threshold_ms,
+				version, claim_until, data, saved_at
 			)
-			VALUES ($1, $2, $3, $4, $5, 'ACTIVE', $6, 1, NULL, $7, clock_timestamp())`,
-			atespace, name, targetKind, targetValue, targetUID, limitMs, string(encoded))
+			VALUES ($1, $2, $3, $4, $5, 'ACTIVE', $6, 0, $7, 1, NULL, $8, clock_timestamp())`,
+			atespace, name, targetKind, targetValue, targetUID, limitMs, nextThreshMs, string(encoded))
 		if err != nil {
 			var pgErr *pgconn.PgError
 			if errors.As(err, &pgErr) && pgErr.Code == pgUniqueViolationCode {
@@ -433,7 +463,7 @@ func (s *Store) CreateBudgetAndPin(ctx context.Context, budget *v1alpha1.Budget)
 		}
 
 		if targetKind == "task" && targetUID != "" {
-			if err := recomputeProjectedExhaustionTx(ctx, tx, atespace, targetUID); err != nil {
+			if err := recomputeNextTriggerTx(ctx, tx, atespace, targetUID); err != nil {
 				return err
 			}
 		}
@@ -454,6 +484,24 @@ func (s *Store) GetBudget(ctx context.Context, atespace, name string) (*v1alpha1
 		return nil, err
 	}
 	return &b, nil
+}
+
+// GetBudgetWarnedPercent returns the persisted warning threshold watermark (0..100).
+func (s *Store) GetBudgetWarnedPercent(ctx context.Context, atespace, name string) (int32, error) {
+	atespace = defaultAtespace(atespace)
+	var wp int32
+	err := s.pool.QueryRow(ctx, `
+		SELECT warned_percent
+		FROM budgets
+		WHERE atespace = $1 AND name = $2`,
+		atespace, name).Scan(&wp)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, store.ErrNotFound
+	}
+	if err != nil {
+		return 0, fmt.Errorf("getting warned_percent for budget %s/%s: %w", atespace, name, err)
+	}
+	return wp, nil
 }
 
 // ListBudgets lists budgets ordered by most recently saved first. A limit <= 0
@@ -520,10 +568,10 @@ func (s *Store) ListBudgetsForTask(ctx context.Context, atespace, taskName, task
 	return out, nil
 }
 
-// UpdateBudget updates a budget with optional CAS (expectedVersion > 0), bumps
-// version, clears claim_until, and recomputes projected_exhaustion_at on any
-// open window.
-func (s *Store) UpdateBudget(ctx context.Context, budget *v1alpha1.Budget, expectedVersion int64) (*v1alpha1.Budget, error) {
+// UpdateBudget updates a budget with optional CAS (expectedVersion > 0),
+// persists warnedPercent, bumps version, clears claim_until, and recomputes
+// next_threshold_ms and next_trigger_at on any open window.
+func (s *Store) UpdateBudget(ctx context.Context, budget *v1alpha1.Budget, expectedVersion int64, warnedPercent int32) (*v1alpha1.Budget, error) {
 	if budget == nil || budget.Metadata == nil || budget.Metadata.Name == "" {
 		return nil, errors.New("budget name is required")
 	}
@@ -533,6 +581,7 @@ func (s *Store) UpdateBudget(ctx context.Context, budget *v1alpha1.Budget, expec
 	}
 	atespace := defaultAtespace(budget.Metadata.Atespace)
 	name := budget.Metadata.Name
+	wp := clampWarnedPercent(warnedPercent)
 
 	var out *v1alpha1.Budget
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
@@ -604,21 +653,25 @@ func (s *Store) UpdateBudget(ctx context.Context, budget *v1alpha1.Budget, expec
 		}
 
 		limitMs := budgetLimitMsPtr(updated)
+		nextThreshMs := store.ComputeNextThresholdMs(updated, wp)
 		if _, err := tx.Exec(ctx, `
 			UPDATE budgets
 			SET state = $3,
 			    target_uid = $4,
 			    limit_active_ms = $5,
-			    version = $6,
+			    warned_percent = $6,
+			    next_threshold_ms = $7,
+			    version = $8,
 			    claim_until = NULL,
-			    data = $7
+			    data = $9
 			WHERE atespace = $1 AND name = $2`,
-			atespace, name, budgetStateToDB(updated.Status.State), updated.Status.TargetUid, limitMs, newVersion, string(encoded)); err != nil {
+			atespace, name, budgetStateToDB(updated.Status.State), updated.Status.TargetUid,
+			limitMs, wp, nextThreshMs, newVersion, string(encoded)); err != nil {
 			return fmt.Errorf("updating budget %s/%s: %w", atespace, name, err)
 		}
 
 		if targetKind == "task" && updated.Status.TargetUid != "" {
-			if err := recomputeProjectedExhaustionTx(ctx, tx, atespace, updated.Status.TargetUid); err != nil {
+			if err := recomputeNextTriggerTx(ctx, tx, atespace, updated.Status.TargetUid); err != nil {
 				return err
 			}
 		}
@@ -632,14 +685,124 @@ func (s *Store) UpdateBudget(ctx context.Context, budget *v1alpha1.Budget, expec
 	return out, nil
 }
 
-// MarkBudgetExhaustedCAS atomically verifies version, closes the active window,
-// marks the budget EXHAUSTED with snapshotted usage & budgetCond, bumps version,
-// and upserts taskCond on the task.
+// MarkBudgetWarnedCAS atomically verifies version, state IN (ACTIVE, WARNING),
+// and warnedPercent > current warned_percent, updates the budget to WARNING
+// with snapshotted usage & budgetCond, advances next_threshold_ms and
+// next_trigger_at without closing any active window, and bumps version.
+func (s *Store) MarkBudgetWarnedCAS(
+	ctx context.Context,
+	atespace, budgetName string,
+	expectedVersion int64,
+	warnedPercent int32,
+	usage time.Duration,
+	budgetCond *v1alpha1.Condition,
+) (*v1alpha1.Budget, error) {
+	atespace = defaultAtespace(atespace)
+	wp := clampWarnedPercent(warnedPercent)
+
+	var out *v1alpha1.Budget
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var (
+			curVersion   int64
+			curState     string
+			curTargetUID string
+			curWarned    int32
+			curData      []byte
+		)
+		err := tx.QueryRow(ctx, `
+			SELECT version, state, target_uid, warned_percent, data
+			FROM budgets
+			WHERE atespace = $1 AND name = $2
+			FOR UPDATE`,
+			atespace, budgetName).Scan(&curVersion, &curState, &curTargetUID, &curWarned, &curData)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return store.ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("locking budget %s/%s: %w", atespace, budgetName, err)
+		}
+		if expectedVersion > 0 && curVersion != expectedVersion {
+			return store.ErrVersionMismatch
+		}
+		if curState != "ACTIVE" && curState != "WARNING" {
+			return store.ErrVersionMismatch
+		}
+		if wp <= curWarned {
+			return store.ErrVersionMismatch
+		}
+
+		var b v1alpha1.Budget
+		if err := unmarshalOpts.Unmarshal(curData, &b); err != nil {
+			return fmt.Errorf("unmarshaling budget %s/%s: %w", atespace, budgetName, err)
+		}
+
+		now, err := dbClockNow(ctx, tx)
+		if err != nil {
+			return err
+		}
+
+		if b.Status == nil {
+			b.Status = &v1alpha1.BudgetStatus{}
+		}
+		newVersion := curVersion + 1
+		b.Status.State = v1alpha1.BudgetState_BUDGET_STATE_WARNING
+		b.Status.Usage = &v1alpha1.BudgetUsage{
+			ActiveDuration: durationpb.New(usage),
+		}
+		if budgetCond != nil {
+			b.Status.Conditions = store.UpsertCondition(b.Status.Conditions, budgetCond, now)
+		}
+		b.Status.Version = newVersion
+		if b.Metadata != nil {
+			b.Metadata.UpdateTime = timestamppb.New(now)
+		}
+
+		nextThreshMs := store.ComputeNextThresholdMs(&b, wp)
+		encoded, err := protojson.Marshal(&b)
+		if err != nil {
+			return fmt.Errorf("marshaling warning budget: %w", err)
+		}
+
+		if _, err := tx.Exec(ctx, `
+			UPDATE budgets
+			SET state = 'WARNING',
+			    warned_percent = $3,
+			    next_threshold_ms = $4,
+			    version = $5,
+			    claim_until = NULL,
+			    data = $6
+			WHERE atespace = $1 AND name = $2`,
+			atespace, budgetName, wp, nextThreshMs, newVersion, string(encoded)); err != nil {
+			return fmt.Errorf("marking budget warning: %w", err)
+		}
+
+		if curTargetUID != "" && b.GetSpec().GetTarget().GetTask() != nil {
+			if err := recomputeNextTriggerTx(ctx, tx, atespace, curTargetUID); err != nil {
+				return err
+			}
+		}
+
+		out = &b
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// MarkBudgetExhaustedCAS atomically verifies version (allowing ACTIVE, WARNING,
+// or EXHAUSTED, rejecting INACTIVE), closes the active window iff closeWindow
+// is true (otherwise snapshots live usage and recomputes next_trigger_at while
+// leaving the window open), marks the budget EXHAUSTED with warned_percent=100,
+// next_threshold_ms=NULL, and budgetCond, bumps version, and upserts taskCond
+// on the task when non-nil.
 func (s *Store) MarkBudgetExhaustedCAS(
 	ctx context.Context,
 	atespace, budgetName string,
 	expectedVersion int64,
 	taskName, actorUID string,
+	closeWindow bool,
 	taskCond, budgetCond *v1alpha1.Condition,
 ) (*v1alpha1.Budget, error) {
 	atespace = defaultAtespace(atespace)
@@ -681,19 +844,26 @@ func (s *Store) MarkBudgetExhaustedCAS(
 			return err
 		}
 
-		var accumMs int64
+		var usageMs int64
 		var foundWindow bool
-		if actorUID != "" {
-			win, err := closeWindowTx(ctx, tx, atespace, actorUID)
-			if err != nil && !errors.Is(err, store.ErrNotFound) {
-				return err
+		if closeWindow {
+			if actorUID != "" {
+				win, err := closeWindowTx(ctx, tx, atespace, actorUID)
+				if err != nil && !errors.Is(err, store.ErrNotFound) {
+					return err
+				}
+				if win != nil {
+					usageMs = win.AccumulatedActiveMs
+					foundWindow = true
+				}
+			} else if curTargetUID != "" {
+				usageMs, foundWindow, err = closeTaskWindowsTx(ctx, tx, atespace, curTargetUID)
+				if err != nil {
+					return err
+				}
 			}
-			if win != nil {
-				accumMs = win.AccumulatedActiveMs
-				foundWindow = true
-			}
-		} else if curTargetUID != "" {
-			accumMs, foundWindow, err = closeTaskWindowsTx(ctx, tx, atespace, curTargetUID)
+		} else {
+			usageMs, foundWindow, err = readEffectiveUsageTx(ctx, tx, atespace, actorUID, curTargetUID)
 			if err != nil {
 				return err
 			}
@@ -706,7 +876,7 @@ func (s *Store) MarkBudgetExhaustedCAS(
 		b.Status.State = v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED
 		if foundWindow || b.Status.Usage == nil {
 			b.Status.Usage = &v1alpha1.BudgetUsage{
-				ActiveDuration: durationpb.New(time.Duration(accumMs) * time.Millisecond),
+				ActiveDuration: durationpb.New(time.Duration(usageMs) * time.Millisecond),
 			}
 		}
 		if budgetCond != nil {
@@ -724,7 +894,12 @@ func (s *Store) MarkBudgetExhaustedCAS(
 
 		if _, err := tx.Exec(ctx, `
 			UPDATE budgets
-			SET state = 'EXHAUSTED', version = $3, claim_until = NULL, data = $4
+			SET state = 'EXHAUSTED',
+			    warned_percent = 100,
+			    next_threshold_ms = NULL,
+			    version = $3,
+			    claim_until = NULL,
+			    data = $4
 			WHERE atespace = $1 AND name = $2`,
 			atespace, budgetName, newVersion, string(encoded)); err != nil {
 			return fmt.Errorf("marking budget exhausted: %w", err)
@@ -732,6 +907,12 @@ func (s *Store) MarkBudgetExhaustedCAS(
 
 		if taskCond != nil && taskName != "" {
 			if err := upsertTaskConditionTx(ctx, tx, atespace, taskName, taskCond, now, true); err != nil {
+				return err
+			}
+		}
+
+		if !closeWindow && curTargetUID != "" && b.GetSpec().GetTarget().GetTask() != nil {
+			if err := recomputeNextTriggerTx(ctx, tx, atespace, curTargetUID); err != nil {
 				return err
 			}
 		}
@@ -864,6 +1045,7 @@ func (s *Store) FreezeTaskBudgetsOnDelete(ctx context.Context, atespace, taskNam
 				UPDATE budgets
 				SET state = 'INACTIVE',
 				    target_uid = $3,
+				    next_threshold_ms = NULL,
 				    version = $4,
 				    claim_until = NULL,
 				    data = $5
@@ -882,7 +1064,7 @@ func (s *Store) FreezeTaskBudgetsOnDelete(ctx context.Context, atespace, taskNam
 }
 
 // DeleteBudget deletes a budget by atespace and name (returning ErrNotFound if
-// 0 rows matched) and recomputes/clears projected_exhaustion_at on open windows.
+// 0 rows matched) and recomputes/clears next_trigger_at on open windows.
 func (s *Store) DeleteBudget(ctx context.Context, atespace, name string) error {
 	atespace = defaultAtespace(atespace)
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
@@ -899,7 +1081,7 @@ func (s *Store) DeleteBudget(ctx context.Context, atespace, name string) error {
 			return fmt.Errorf("deleting budget %s/%s: %w", atespace, name, err)
 		}
 		if targetKind == "task" && targetUID != "" {
-			if err := recomputeProjectedExhaustionTx(ctx, tx, atespace, targetUID); err != nil {
+			if err := recomputeNextTriggerTx(ctx, tx, atespace, targetUID); err != nil {
 				return err
 			}
 		}
@@ -917,7 +1099,7 @@ func (s *Store) EnsureActorWindow(ctx context.Context, atespace, actorUID, taskN
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO actor_active_windows (
 			atespace, actor_uid, task_name, task_uid, session_id,
-			accumulated_active_ms, active_since, projected_exhaustion_at, updated_at
+			accumulated_active_ms, active_since, next_trigger_at, updated_at
 		)
 		VALUES ($1, $2, $3, $4, $5, 0, NULL, NULL, clock_timestamp())
 		ON CONFLICT (atespace, actor_uid) DO NOTHING`,
@@ -929,7 +1111,7 @@ func (s *Store) EnsureActorWindow(ctx context.Context, atespace, actorUID, taskN
 }
 
 // OpenActiveWindow idempotently opens an actor's active window using
-// COALESCE(active_since, clock_timestamp()) and computes projected_exhaustion_at.
+// COALESCE(active_since, clock_timestamp()) and computes next_trigger_at.
 func (s *Store) OpenActiveWindow(ctx context.Context, atespace, actorUID, taskName, taskUID, sessionID string) (*store.ActiveWindow, error) {
 	if actorUID == "" {
 		return nil, errors.New("actor UID is required")
@@ -942,7 +1124,7 @@ func (s *Store) OpenActiveWindow(ctx context.Context, atespace, actorUID, taskNa
 		err := tx.QueryRow(ctx, `
 			INSERT INTO actor_active_windows (
 				atespace, actor_uid, task_name, task_uid, session_id,
-				accumulated_active_ms, active_since, projected_exhaustion_at, updated_at
+				accumulated_active_ms, active_since, next_trigger_at, updated_at
 			)
 			VALUES ($1, $2, $3, $4, $5, 0, clock_timestamp(), NULL, clock_timestamp())
 			ON CONFLICT (atespace, actor_uid) DO UPDATE
@@ -952,25 +1134,25 @@ func (s *Store) OpenActiveWindow(ctx context.Context, atespace, actorUID, taskNa
 			    active_since = COALESCE(actor_active_windows.active_since, clock_timestamp()),
 			    updated_at = clock_timestamp()
 			RETURNING atespace, actor_uid, task_name, task_uid, session_id,
-			          accumulated_active_ms, active_since, projected_exhaustion_at, updated_at`,
+			          accumulated_active_ms, active_since, next_trigger_at, updated_at`,
 			atespace, actorUID, taskName, taskUID, sessionID).Scan(
 			&w.Atespace, &w.ActorUID, &w.TaskName, &w.TaskUID, &w.SessionID,
-			&w.AccumulatedActiveMs, &w.ActiveSince, &w.ProjectedExhaustionAt, &w.UpdatedAt,
+			&w.AccumulatedActiveMs, &w.ActiveSince, &w.NextTriggerAt, &w.UpdatedAt,
 		)
 		if err != nil {
 			return fmt.Errorf("opening actor active window %s/%s: %w", atespace, actorUID, err)
 		}
 
 		if w.TaskUID != "" {
-			if err := recomputeProjectedExhaustionTx(ctx, tx, atespace, w.TaskUID); err != nil {
+			if err := recomputeNextTriggerTx(ctx, tx, atespace, w.TaskUID); err != nil {
 				return err
 			}
 			if err := tx.QueryRow(ctx, `
-				SELECT projected_exhaustion_at
+				SELECT next_trigger_at
 				FROM actor_active_windows
 				WHERE atespace = $1 AND actor_uid = $2`,
-				atespace, actorUID).Scan(&w.ProjectedExhaustionAt); err != nil {
-				return fmt.Errorf("reading projected exhaustion: %w", err)
+				atespace, actorUID).Scan(&w.NextTriggerAt); err != nil {
+				return fmt.Errorf("reading next trigger time: %w", err)
 			}
 		}
 		out = &w
@@ -983,7 +1165,7 @@ func (s *Store) OpenActiveWindow(ctx context.Context, atespace, actorUID, taskNa
 }
 
 // CloseActiveWindow banks elapsed active milliseconds into accumulated_active_ms
-// and clears active_since and projected_exhaustion_at.
+// and clears active_since and next_trigger_at.
 func (s *Store) CloseActiveWindow(ctx context.Context, atespace, actorUID string) (*store.ActiveWindow, error) {
 	atespace = defaultAtespace(atespace)
 	var out *store.ActiveWindow
@@ -1005,13 +1187,13 @@ func closeWindowTx(ctx context.Context, tx pgx.Tx, atespace, actorUID string) (*
 	var w store.ActiveWindow
 	err := tx.QueryRow(ctx, `
 		SELECT atespace, actor_uid, task_name, task_uid, session_id,
-		       accumulated_active_ms, active_since, projected_exhaustion_at, updated_at
+		       accumulated_active_ms, active_since, next_trigger_at, updated_at
 		FROM actor_active_windows
 		WHERE atespace = $1 AND actor_uid = $2
 		FOR UPDATE`,
 		atespace, actorUID).Scan(
 		&w.Atespace, &w.ActorUID, &w.TaskName, &w.TaskUID, &w.SessionID,
-		&w.AccumulatedActiveMs, &w.ActiveSince, &w.ProjectedExhaustionAt, &w.UpdatedAt,
+		&w.AccumulatedActiveMs, &w.ActiveSince, &w.NextTriggerAt, &w.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, store.ErrNotFound
@@ -1026,14 +1208,14 @@ func closeWindowTx(ctx context.Context, tx pgx.Tx, atespace, actorUID string) (*
 		UPDATE actor_active_windows
 		SET accumulated_active_ms = accumulated_active_ms + GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - active_since)) * 1000))::bigint,
 		    active_since = NULL,
-		    projected_exhaustion_at = NULL,
+		    next_trigger_at = NULL,
 		    updated_at = clock_timestamp()
 		WHERE atespace = $1 AND actor_uid = $2
 		RETURNING atespace, actor_uid, task_name, task_uid, session_id,
-		          accumulated_active_ms, active_since, projected_exhaustion_at, updated_at`,
+		          accumulated_active_ms, active_since, next_trigger_at, updated_at`,
 		atespace, actorUID).Scan(
 		&w.Atespace, &w.ActorUID, &w.TaskName, &w.TaskUID, &w.SessionID,
-		&w.AccumulatedActiveMs, &w.ActiveSince, &w.ProjectedExhaustionAt, &w.UpdatedAt,
+		&w.AccumulatedActiveMs, &w.ActiveSince, &w.NextTriggerAt, &w.UpdatedAt,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("closing actor window %s/%s: %w", atespace, actorUID, err)
@@ -1050,7 +1232,7 @@ func closeTaskWindowsTx(ctx context.Context, tx pgx.Tx, atespace, taskUID string
 		        ELSE accumulated_active_ms
 		    END,
 		    active_since = NULL,
-		    projected_exhaustion_at = NULL,
+		    next_trigger_at = NULL,
 		    updated_at = clock_timestamp()
 		WHERE atespace = $1 AND task_uid = $2
 		RETURNING accumulated_active_ms`,
@@ -1067,6 +1249,49 @@ func closeTaskWindowsTx(ctx context.Context, tx pgx.Tx, atespace, taskUID string
 		total += v
 	}
 	return total, len(vals) > 0, nil
+}
+
+func readEffectiveUsageTx(ctx context.Context, tx pgx.Tx, atespace, actorUID, taskUID string) (int64, bool, error) {
+	if actorUID != "" {
+		var effMs int64
+		err := tx.QueryRow(ctx, `
+			SELECT CASE
+			        WHEN active_since IS NOT NULL THEN
+			            (accumulated_active_ms + GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - active_since)) * 1000)))::bigint
+			        ELSE accumulated_active_ms
+			    END
+			FROM actor_active_windows
+			WHERE atespace = $1 AND actor_uid = $2`,
+			atespace, actorUID).Scan(&effMs)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, false, nil
+		}
+		if err != nil {
+			return 0, false, fmt.Errorf("reading effective actor usage %s/%s: %w", atespace, actorUID, err)
+		}
+		return effMs, true, nil
+	}
+	if taskUID != "" {
+		var total int64
+		var count int64
+		err := tx.QueryRow(ctx, `
+			SELECT COALESCE(SUM(
+			        CASE
+			            WHEN active_since IS NOT NULL THEN
+			                (accumulated_active_ms + GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - active_since)) * 1000)))::bigint
+			            ELSE accumulated_active_ms
+			        END
+			    ), 0)::bigint,
+			    COUNT(*)
+			FROM actor_active_windows
+			WHERE atespace = $1 AND task_uid = $2`,
+			atespace, taskUID).Scan(&total, &count)
+		if err != nil {
+			return 0, false, fmt.Errorf("reading effective task usage %s/%s: %w", atespace, taskUID, err)
+		}
+		return total, count > 0, nil
+	}
+	return 0, false, nil
 }
 
 // GetActorUsage returns active-duration usage for an actor using Postgres
@@ -1191,7 +1416,7 @@ func (s *Store) LookupTaskActorUID(ctx context.Context, atespace, taskUID string
 func (s *Store) ListOpenActiveWindows(ctx context.Context) ([]store.ActiveWindow, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT atespace, actor_uid, task_name, task_uid, session_id,
-		       accumulated_active_ms, active_since, projected_exhaustion_at, updated_at
+		       accumulated_active_ms, active_since, next_trigger_at, updated_at
 		FROM actor_active_windows
 		WHERE active_since IS NOT NULL
 		ORDER BY atespace ASC, task_name ASC, actor_uid ASC`)
@@ -1202,7 +1427,7 @@ func (s *Store) ListOpenActiveWindows(ctx context.Context) ([]store.ActiveWindow
 		var w store.ActiveWindow
 		err := r.Scan(
 			&w.Atespace, &w.ActorUID, &w.TaskName, &w.TaskUID, &w.SessionID,
-			&w.AccumulatedActiveMs, &w.ActiveSince, &w.ProjectedExhaustionAt, &w.UpdatedAt,
+			&w.AccumulatedActiveMs, &w.ActiveSince, &w.NextTriggerAt, &w.UpdatedAt,
 		)
 		return w, err
 	})
@@ -1212,8 +1437,9 @@ func (s *Store) ListOpenActiveWindows(ctx context.Context) ([]store.ActiveWindow
 	return out, nil
 }
 
-// ClaimDueBudgets selects due ACTIVE bound budgets in a short transaction using
-// FOR UPDATE OF b SKIP LOCKED and stamps claim_until = clock_timestamp() + leaseTTL.
+// ClaimDueBudgets selects due ACTIVE/WARNING bound budgets in a short
+// transaction using FOR UPDATE OF b SKIP LOCKED and stamps
+// claim_until = clock_timestamp() + leaseTTL.
 func (s *Store) ClaimDueBudgets(ctx context.Context, limit int, leaseTTL time.Duration) ([]store.DueBudget, error) {
 	if limit <= 0 {
 		limit = 64
@@ -1226,23 +1452,29 @@ func (s *Store) ClaimDueBudgets(ctx context.Context, limit int, leaseTTL time.Du
 	var claimed []store.DueBudget
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
-			WITH raw_candidates AS (
+			WITH now_ts AS MATERIALIZED (
+				SELECT clock_timestamp() AS now
+			),
+			raw_candidates AS (
 				SELECT b.atespace, b.name,
 				       COALESCE(NULLIF(w.task_name, ''), b.target_value) AS task_name,
 				       b.target_uid,
 				       w.actor_uid,
 				       w.updated_at AS win_updated_at
-				FROM actor_active_windows w
+				FROM now_ts t
+				JOIN actor_active_windows w
+				  ON w.active_since IS NOT NULL
+				 AND w.next_trigger_at IS NOT NULL
+				 AND w.next_trigger_at <= t.now
 				JOIN budgets b
 				  ON b.atespace = w.atespace
 				 AND b.target_kind = 'task'
 				 AND b.target_uid = w.task_uid
-				WHERE w.active_since IS NOT NULL
-				  AND w.projected_exhaustion_at IS NOT NULL
-				  AND w.projected_exhaustion_at <= clock_timestamp()
-				  AND b.state = 'ACTIVE'
+				WHERE b.state IN ('ACTIVE', 'WARNING')
 				  AND b.limit_active_ms IS NOT NULL
-				  AND (b.claim_until IS NULL OR b.claim_until <= clock_timestamp())
+				  AND b.next_threshold_ms IS NOT NULL
+				  AND (b.claim_until IS NULL OR b.claim_until <= t.now)
+				  AND (w.accumulated_active_ms + GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (t.now - w.active_since)) * 1000))::bigint) >= b.next_threshold_ms
 
 				UNION ALL
 
@@ -1251,16 +1483,18 @@ func (s *Store) ClaimDueBudgets(ctx context.Context, limit int, leaseTTL time.Du
 				       b.target_uid,
 				       COALESCE(w.actor_uid, '') AS actor_uid,
 				       w.updated_at AS win_updated_at
-				FROM budgets b
+				FROM now_ts t
+				JOIN budgets b
+				  ON b.state IN ('ACTIVE', 'WARNING')
+				 AND b.target_kind = 'task'
+				 AND b.target_uid <> ''
+				 AND b.limit_active_ms IS NOT NULL
+				 AND b.next_threshold_ms IS NOT NULL
+				 AND (b.claim_until IS NULL OR b.claim_until <= t.now)
 				LEFT JOIN actor_active_windows w
 				  ON w.atespace = b.atespace
 				 AND w.task_uid = b.target_uid
-				WHERE b.state = 'ACTIVE'
-				  AND b.target_kind = 'task'
-				  AND b.target_uid <> ''
-				  AND b.limit_active_ms IS NOT NULL
-				  AND (b.claim_until IS NULL OR b.claim_until <= clock_timestamp())
-				  AND (b.limit_active_ms <= 0 OR COALESCE(w.accumulated_active_ms, 0) >= b.limit_active_ms)
+				WHERE b.limit_active_ms <= 0 OR COALESCE(w.accumulated_active_ms, 0) >= b.next_threshold_ms
 			),
 			candidates AS (
 				SELECT DISTINCT ON (atespace, name)
@@ -1269,12 +1503,15 @@ func (s *Store) ClaimDueBudgets(ctx context.Context, limit int, leaseTTL time.Du
 				ORDER BY atespace, name, win_updated_at DESC NULLS LAST
 			),
 			locked AS (
-				SELECT b.atespace, b.name, b.version, c.task_name, c.target_uid, c.actor_uid, b.limit_active_ms
+				SELECT b.atespace, b.name, b.version, b.state, b.warned_percent,
+				       c.task_name, c.target_uid, c.actor_uid, b.limit_active_ms, b.next_threshold_ms
 				FROM budgets b
 				JOIN candidates c ON c.atespace = b.atespace AND c.name = b.name
-				WHERE b.state = 'ACTIVE'
+				CROSS JOIN now_ts t
+				WHERE b.state IN ('ACTIVE', 'WARNING')
 				  AND b.limit_active_ms IS NOT NULL
-				  AND (b.claim_until IS NULL OR b.claim_until <= clock_timestamp())
+				  AND b.next_threshold_ms IS NOT NULL
+				  AND (b.claim_until IS NULL OR b.claim_until <= t.now)
 				ORDER BY b.atespace ASC, b.name ASC
 				LIMIT $1
 				FOR UPDATE OF b SKIP LOCKED
@@ -1283,17 +1520,20 @@ func (s *Store) ClaimDueBudgets(ctx context.Context, limit int, leaseTTL time.Du
 			SET claim_until = clock_timestamp() + $2 * interval '1 millisecond'
 			FROM locked l
 			WHERE b.atespace = l.atespace AND b.name = l.name
-			RETURNING l.atespace, l.name, l.version, l.task_name, l.target_uid, l.actor_uid, l.limit_active_ms`,
+			RETURNING l.atespace, l.name, l.version, l.state, l.warned_percent,
+			          l.task_name, l.target_uid, l.actor_uid, l.limit_active_ms, l.next_threshold_ms`,
 			limit, leaseMs)
 		if err != nil {
 			return fmt.Errorf("claiming due budgets: %w", err)
 		}
 		claimed, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (store.DueBudget, error) {
 			var d store.DueBudget
+			var stateStr string
 			err := r.Scan(
-				&d.Atespace, &d.BudgetName, &d.BudgetVersion,
-				&d.TaskName, &d.TaskUID, &d.ActorUID, &d.LimitActiveMs,
+				&d.Atespace, &d.BudgetName, &d.BudgetVersion, &stateStr, &d.WarnedPercent,
+				&d.TaskName, &d.TaskUID, &d.ActorUID, &d.LimitActiveMs, &d.NextThresholdMs,
 			)
+			d.BudgetState = budgetStateFromDB(stateStr)
 			return d, err
 		})
 		if err != nil {
@@ -1320,35 +1560,35 @@ func (s *Store) ReleaseDueBudgetClaim(ctx context.Context, atespace, budgetName 
 	return nil
 }
 
-func recomputeProjectedExhaustionTx(ctx context.Context, tx pgx.Tx, atespace, taskUID string) error {
-	var minLimit *int64
+func recomputeNextTriggerTx(ctx context.Context, tx pgx.Tx, atespace, taskUID string) error {
+	var minThresh *int64
 	if err := tx.QueryRow(ctx, `
-		SELECT MIN(limit_active_ms)
+		SELECT MIN(next_threshold_ms)
 		FROM budgets
 		WHERE atespace = $1
 		  AND target_kind = 'task'
 		  AND target_uid = $2
-		  AND state = 'ACTIVE'
-		  AND limit_active_ms IS NOT NULL`,
-		atespace, taskUID).Scan(&minLimit); err != nil {
-		return fmt.Errorf("computing minimum active budget limit: %w", err)
+		  AND state IN ('ACTIVE', 'WARNING')
+		  AND next_threshold_ms IS NOT NULL`,
+		atespace, taskUID).Scan(&minThresh); err != nil {
+		return fmt.Errorf("computing minimum next budget threshold: %w", err)
 	}
-	if minLimit == nil {
+	if minThresh == nil {
 		if _, err := tx.Exec(ctx, `
 			UPDATE actor_active_windows
-			SET projected_exhaustion_at = NULL
+			SET next_trigger_at = NULL
 			WHERE atespace = $1 AND task_uid = $2 AND active_since IS NOT NULL`,
 			atespace, taskUID); err != nil {
-			return fmt.Errorf("clearing projected exhaustion: %w", err)
+			return fmt.Errorf("clearing next trigger time: %w", err)
 		}
 		return nil
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE actor_active_windows
-		SET projected_exhaustion_at = active_since + GREATEST(0, $3 - accumulated_active_ms) * interval '1 millisecond'
+		SET next_trigger_at = active_since + GREATEST(0, $3 - accumulated_active_ms) * interval '1 millisecond'
 		WHERE atespace = $1 AND task_uid = $2 AND active_since IS NOT NULL`,
-		atespace, taskUID, *minLimit); err != nil {
-		return fmt.Errorf("updating projected exhaustion: %w", err)
+		atespace, taskUID, *minThresh); err != nil {
+		return fmt.Errorf("updating next trigger time: %w", err)
 	}
 	return nil
 }

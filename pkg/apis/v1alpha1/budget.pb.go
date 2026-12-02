@@ -44,6 +44,7 @@ const (
 	BudgetState_BUDGET_STATE_ACTIVE      BudgetState = 1
 	BudgetState_BUDGET_STATE_EXHAUSTED   BudgetState = 2
 	BudgetState_BUDGET_STATE_INACTIVE    BudgetState = 3
+	BudgetState_BUDGET_STATE_WARNING     BudgetState = 4
 )
 
 // Enum value maps for BudgetState.
@@ -53,12 +54,14 @@ var (
 		1: "BUDGET_STATE_ACTIVE",
 		2: "BUDGET_STATE_EXHAUSTED",
 		3: "BUDGET_STATE_INACTIVE",
+		4: "BUDGET_STATE_WARNING",
 	}
 	BudgetState_value = map[string]int32{
 		"BUDGET_STATE_UNSPECIFIED": 0,
 		"BUDGET_STATE_ACTIVE":      1,
 		"BUDGET_STATE_EXHAUSTED":   2,
 		"BUDGET_STATE_INACTIVE":    3,
+		"BUDGET_STATE_WARNING":     4,
 	}
 )
 
@@ -179,7 +182,22 @@ type BudgetSpec struct {
 	//
 	// +k8s:required
 	// +k8s:customValidation # at least one limit field must be set
-	Limits        *BudgetLimits `protobuf:"bytes,2,opt,name=limits,proto3" json:"limits,omitempty"`
+	Limits *BudgetLimits `protobuf:"bytes,2,opt,name=limits,proto3" json:"limits,omitempty"`
+	// Optional warning thresholds as percentages of the limit (each in [1, 99],
+	// at most 10 entries, no duplicates). Crossing a threshold transitions the
+	// budget to Warning and emits an edge-triggered ax.budget.warning event.
+	//
+	// +k8s:optional
+	// +k8s:maxItems=10
+	// +k8s:customValidation # each entry in [1, 99], no duplicates
+	WarnAtPercent []int32 `protobuf:"varint,3,rep,packed,name=warn_at_percent,json=warnAtPercent,proto3" json:"warn_at_percent,omitempty"`
+	// Optional action taken when the budget reaches 100% of its limit:
+	// "Suspend" (default when omitted) or "WarnOnly" (marks Exhausted and emits
+	// ax.budget.exhausted without suspending the task or blocking ResumeTask).
+	//
+	// +k8s:optional
+	// +k8s:customValidation # empty, "Suspend", or "WarnOnly"
+	Action        string `protobuf:"bytes,4,opt,name=action,proto3" json:"action,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -226,6 +244,20 @@ func (x *BudgetSpec) GetLimits() *BudgetLimits {
 		return x.Limits
 	}
 	return nil
+}
+
+func (x *BudgetSpec) GetWarnAtPercent() []int32 {
+	if x != nil {
+		return x.WarnAtPercent
+	}
+	return nil
+}
+
+func (x *BudgetSpec) GetAction() string {
+	if x != nil {
+		return x.Action
+	}
+	return ""
 }
 
 // BudgetTarget identifies the resource governed by a Budget. Exactly one
@@ -901,11 +933,13 @@ const file_pkg_apis_v1alpha1_budget_proto_rawDesc = "" +
 	"\x04kind\x18\x02 \x01(\tR\x04kind\x123\n" +
 	"\bmetadata\x18\x03 \x01(\v2\x17.ax.v1alpha1.ObjectMetaR\bmetadata\x12+\n" +
 	"\x04spec\x18\x04 \x01(\v2\x17.ax.v1alpha1.BudgetSpecR\x04spec\x121\n" +
-	"\x06status\x18\x05 \x01(\v2\x19.ax.v1alpha1.BudgetStatusR\x06status\"r\n" +
+	"\x06status\x18\x05 \x01(\v2\x19.ax.v1alpha1.BudgetStatusR\x06status\"\xb2\x01\n" +
 	"\n" +
 	"BudgetSpec\x121\n" +
 	"\x06target\x18\x01 \x01(\v2\x19.ax.v1alpha1.BudgetTargetR\x06target\x121\n" +
-	"\x06limits\x18\x02 \x01(\v2\x19.ax.v1alpha1.BudgetLimitsR\x06limits\"q\n" +
+	"\x06limits\x18\x02 \x01(\v2\x19.ax.v1alpha1.BudgetLimitsR\x06limits\x12&\n" +
+	"\x0fwarn_at_percent\x18\x03 \x03(\x05R\rwarnAtPercent\x12\x16\n" +
+	"\x06action\x18\x04 \x01(\tR\x06action\"q\n" +
 	"\fBudgetTarget\x12+\n" +
 	"\x04task\x18\x01 \x01(\v2\x17.ax.v1alpha1.TaskTargetR\x04task\x124\n" +
 	"\asession\x18\x02 \x01(\v2\x1a.ax.v1alpha1.SessionTargetR\asession\"2\n" +
@@ -948,12 +982,13 @@ const file_pkg_apis_v1alpha1_budget_proto_rawDesc = "" +
 	"\x10expected_version\x18\x02 \x01(\x03R\x0fexpectedVersion\"E\n" +
 	"\x13DeleteBudgetRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name*{\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name*\x95\x01\n" +
 	"\vBudgetState\x12\x1c\n" +
 	"\x18BUDGET_STATE_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13BUDGET_STATE_ACTIVE\x10\x01\x12\x1a\n" +
 	"\x16BUDGET_STATE_EXHAUSTED\x10\x02\x12\x19\n" +
-	"\x15BUDGET_STATE_INACTIVE\x10\x03B(Z&github.com/google/ax/pkg/apis/v1alpha1b\x06proto3"
+	"\x15BUDGET_STATE_INACTIVE\x10\x03\x12\x18\n" +
+	"\x14BUDGET_STATE_WARNING\x10\x04B(Z&github.com/google/ax/pkg/apis/v1alpha1b\x06proto3"
 
 var (
 	file_pkg_apis_v1alpha1_budget_proto_rawDescOnce sync.Once

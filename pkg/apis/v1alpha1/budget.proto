@@ -44,6 +44,23 @@ message BudgetSpec {
   // +k8s:required
   // +k8s:customValidation # at least one limit field must be set
   BudgetLimits limits = 2;
+
+  // Optional warning thresholds as percentages of the limit (each in [1, 99],
+  // at most 10 entries, no duplicates). Crossing a threshold transitions the
+  // budget to Warning and emits an edge-triggered ax.budget.warning event.
+  //
+  // +k8s:optional
+  // +k8s:maxItems=10
+  // +k8s:customValidation # each entry in [1, 99], no duplicates
+  repeated int32 warn_at_percent = 3;
+
+  // Optional action taken when the budget reaches 100% of its limit:
+  // "Suspend" (default when omitted) or "WarnOnly" (marks Exhausted and emits
+  // ax.budget.exhausted without suspending the task or blocking ResumeTask).
+  //
+  // +k8s:optional
+  // +k8s:customValidation # empty, "Suspend", or "WarnOnly"
+  string action = 4;
 }
 
 // BudgetTarget identifies the resource governed by a Budget. Exactly one
@@ -93,6 +110,7 @@ enum BudgetState {
   BUDGET_STATE_ACTIVE = 1;
   BUDGET_STATE_EXHAUSTED = 2;
   BUDGET_STATE_INACTIVE = 3;
+  BUDGET_STATE_WARNING = 4;
 }
 
 message BudgetUsage {

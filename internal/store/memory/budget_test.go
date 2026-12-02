@@ -223,12 +223,12 @@ func TestBudget_ActiveWindowsUsageAndClaimDue(t *testing.T) {
 		t.Fatalf("CreateBudgetAndPin: err=%v boundTask=%v", err, boundTask)
 	}
 
-	// Open active window -> projected exhaustion is T0 + 10s.
+	// Open active window -> next trigger is T0 + 10s.
 	w, err := s.OpenActiveWindow(ctx, "default", "actor-uid-1", "t1", "task-uid-1", "sess-1")
 	if err != nil {
 		t.Fatalf("OpenActiveWindow: %v", err)
 	}
-	if w.ActiveSince == nil || w.ProjectedExhaustionAt == nil || !w.ProjectedExhaustionAt.Equal(clk.Now().Add(10*time.Second)) {
+	if w.ActiveSince == nil || w.NextTriggerAt == nil || !w.NextTriggerAt.Equal(clk.Now().Add(10*time.Second)) {
 		t.Fatalf("unexpected open window: %+v", w)
 	}
 
@@ -256,7 +256,7 @@ func TestBudget_ActiveWindowsUsageAndClaimDue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if closed.AccumulatedActiveMs != 3000 || closed.ActiveSince != nil || closed.ProjectedExhaustionAt != nil {
+	if closed.AccumulatedActiveMs != 3000 || closed.ActiveSince != nil || closed.NextTriggerAt != nil {
 		t.Fatalf("unexpected closed window: %+v", closed)
 	}
 	clk.Advance(5 * time.Second)
@@ -268,13 +268,13 @@ func TestBudget_ActiveWindowsUsageAndClaimDue(t *testing.T) {
 		t.Fatalf("usage should remain frozen at 3s while suspended: %+v", uFrozen)
 	}
 
-	// Resume again -> remaining is 7s, so projected_exhaustion_at = now + 7s.
+	// Resume again -> remaining is 7s, so next_trigger_at = now + 7s.
 	reopened, err := s.OpenActiveWindow(ctx, "default", "actor-uid-1", "t1", "task-uid-1", "sess-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reopened.ProjectedExhaustionAt == nil || !reopened.ProjectedExhaustionAt.Equal(clk.Now().Add(7*time.Second)) {
-		t.Fatalf("unexpected reopened projected exhaustion: %+v", reopened)
+	if reopened.NextTriggerAt == nil || !reopened.NextTriggerAt.Equal(clk.Now().Add(7*time.Second)) {
+		t.Fatalf("unexpected reopened next trigger: %+v", reopened)
 	}
 
 	// Not due at +6s.
@@ -307,12 +307,12 @@ func TestBudget_ActiveWindowsUsageAndClaimDue(t *testing.T) {
 	}
 
 	// MarkBudgetExhaustedCAS rejects stale expectedVersion.
-	if _, err := s.MarkBudgetExhaustedCAS(ctx, "default", "b1", b.GetStatus().GetVersion()+99, "t1", "actor-uid-1", nil, nil); !errors.Is(err, store.ErrVersionMismatch) {
+	if _, err := s.MarkBudgetExhaustedCAS(ctx, "default", "b1", b.GetStatus().GetVersion()+99, "t1", "actor-uid-1", true, nil, nil); !errors.Is(err, store.ErrVersionMismatch) {
 		t.Fatalf("stale CAS err = %v, want ErrVersionMismatch", err)
 	}
 
 	// MarkBudgetExhaustedCAS succeeds with matching version, closes window, marks EXHAUSTED, and preserves WorkspaceReady on task.
-	ex, err := s.MarkBudgetExhaustedCAS(ctx, "default", "b1", b.GetStatus().GetVersion(), "t1", "actor-uid-1",
+	ex, err := s.MarkBudgetExhaustedCAS(ctx, "default", "b1", b.GetStatus().GetVersion(), "t1", "actor-uid-1", true,
 		&v1alpha1.Condition{Type: v1alpha1.ConditionWithinBudget, Status: "False", Reason: v1alpha1.ReasonBudgetExhausted, Message: "exhausted"},
 		&v1alpha1.Condition{Type: v1alpha1.BudgetConditionWithinLimits, Status: "False", Reason: v1alpha1.BudgetReasonExhausted, Message: "exhausted"},
 	)
@@ -321,6 +321,9 @@ func TestBudget_ActiveWindowsUsageAndClaimDue(t *testing.T) {
 	}
 	if ex.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED || ex.GetStatus().GetUsage().GetActiveDuration().AsDuration() != 10*time.Second {
 		t.Fatalf("unexpected exhausted budget: %+v", ex.GetStatus())
+	}
+	if wp, err := s.GetBudgetWarnedPercent(ctx, "default", "b1"); err != nil || wp != 100 {
+		t.Fatalf("warned_percent after exhaustion = (%d, %v), want (100, nil)", wp, err)
 	}
 	gotTask, err := s.GetTask(ctx, "default", "t1")
 	if err != nil {
@@ -337,7 +340,7 @@ func TestBudget_ActiveWindowsUsageAndClaimDue(t *testing.T) {
 	// Top-up via UpdateBudget (CAS) clears exhaustion and updates limit.
 	ex.Spec.Limits.ActiveDuration = durationpb.New(30 * time.Second)
 	ex.Status.State = v1alpha1.BudgetState_BUDGET_STATE_ACTIVE
-	updated, err := s.UpdateBudget(ctx, ex, ex.GetStatus().GetVersion())
+	updated, err := s.UpdateBudget(ctx, ex, ex.GetStatus().GetVersion(), 0)
 	if err != nil {
 		t.Fatalf("UpdateBudget: %v", err)
 	}
@@ -360,7 +363,7 @@ func TestBudget_ActiveWindowsUsageAndClaimDue(t *testing.T) {
 		t.Fatalf("unexpected session usage: %+v", sessUsage)
 	}
 
-	// DeleteBudget clears projected_exhaustion_at and returns ErrNotFound on second delete.
+	// DeleteBudget clears next_trigger_at and returns ErrNotFound on second delete.
 	if _, err := s.OpenActiveWindow(ctx, "default", "actor-uid-1", "t1", "task-uid-1", "sess-1"); err != nil {
 		t.Fatal(err)
 	}
@@ -375,8 +378,8 @@ func TestBudget_ActiveWindowsUsageAndClaimDue(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, ow := range openAfterDel {
-		if ow.ActorUID == "actor-uid-1" && ow.ProjectedExhaustionAt != nil {
-			t.Fatalf("expected ProjectedExhaustionAt cleared after DeleteBudget, got %v", ow.ProjectedExhaustionAt)
+		if ow.ActorUID == "actor-uid-1" && ow.NextTriggerAt != nil {
+			t.Fatalf("expected NextTriggerAt cleared after DeleteBudget, got %v", ow.NextTriggerAt)
 		}
 	}
 }
@@ -509,5 +512,120 @@ func TestBudget_SpecUIDPreventsCrossTaskMatchAndFreeze(t *testing.T) {
 	})
 	if err != nil || len(pinned) != 1 || pinned[0].GetStatus().GetTargetUid() != "uid-2" {
 		t.Fatalf("SaveTaskAndPinBudgets(uid-2) = (%+v, %v), want b-uid2 pinned to uid-2", pinned, err)
+	}
+}
+
+func TestBudget_WarningThresholdsAndWarnOnlyExhaustionStore(t *testing.T) {
+	ctx := t.Context()
+	clk := newFakeClock(time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC))
+	s := memory.NewStoreWithClock(clk.Now)
+
+	// Verify helper edge cases (1ms limit, 0s limit, unsorted warnAt).
+	if got := store.WarnThresholdMs(10000, 60); got != 6000 {
+		t.Fatalf("WarnThresholdMs(10000, 60) = %d, want 6000", got)
+	}
+	if got := store.WarnThresholdMs(1, 80); got != 1 {
+		t.Fatalf("WarnThresholdMs(1, 80) = %d, want 1", got)
+	}
+	if got := store.HighestCrossedWarnPercent([]int32{80, 50}, 1, 0); got != 0 {
+		t.Fatalf("HighestCrossedWarnPercent(1ms, 0ms) = %d, want 0", got)
+	}
+	if got := store.HighestCrossedWarnPercent([]int32{80, 50}, 10000, 8500); got != 80 {
+		t.Fatalf("HighestCrossedWarnPercent(10s, 8.5s) = %d, want 80", got)
+	}
+	if got := store.HighestCrossedWarnPercent([]int32{80, 50}, 10000, 10000); got != 0 {
+		t.Fatalf("HighestCrossedWarnPercent at 100%% = %d, want 0", got)
+	}
+
+	task := &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Atespace: "default", Name: "t-warn", Uid: "uid-warn"},
+	}
+	if _, err := s.SaveTaskAndPinBudgets(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	b := newTaskBudget("default", "b-warn", "t-warn", 10*time.Second)
+	b.Spec.WarnAtPercent = []int32{80, 50}
+	b.Spec.Action = v1alpha1.BudgetActionWarnOnly
+	created, _, err := s.CreateBudgetAndPin(ctx, b)
+	if err != nil {
+		t.Fatalf("CreateBudgetAndPin: %v", err)
+	}
+
+	// Open window: next_trigger_at must point to 50% (T0 + 5s), not 10s.
+	w, err := s.OpenActiveWindow(ctx, "default", "actor-warn", "t-warn", "uid-warn", "sess-warn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.NextTriggerAt == nil || !w.NextTriggerAt.Equal(clk.Now().Add(5*time.Second)) {
+		t.Fatalf("initial NextTriggerAt = %v, want T0+5s", w.NextTriggerAt)
+	}
+
+	// At +4s: nothing due.
+	clk.Advance(4 * time.Second)
+	if due, err := s.ClaimDueBudgets(ctx, 16, 10*time.Second); err != nil || len(due) != 0 {
+		t.Fatalf("expected 0 due at 4s, got %+v, %v", due, err)
+	}
+
+	// At +5s: claimed for 50% warning.
+	clk.Advance(1 * time.Second)
+	due, err := s.ClaimDueBudgets(ctx, 16, 10*time.Second)
+	if err != nil || len(due) != 1 || due[0].WarnedPercent != 0 || due[0].NextThresholdMs != 5000 {
+		t.Fatalf("expected 50%% claim at 5s, got %+v, %v", due, err)
+	}
+
+	// MarkBudgetWarnedCAS advances state -> WARNING, warned_percent -> 50, next_trigger_at -> T0+8s, window stays open.
+	warned, err := s.MarkBudgetWarnedCAS(ctx, "default", "b-warn", created.GetStatus().GetVersion(), 50, 5*time.Second,
+		&v1alpha1.Condition{Type: v1alpha1.BudgetConditionWithinLimits, Status: "True", Reason: v1alpha1.BudgetReasonWarning, Message: "50% reached"})
+	if err != nil {
+		t.Fatalf("MarkBudgetWarnedCAS(50): %v", err)
+	}
+	if warned.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_WARNING {
+		t.Fatalf("state = %v, want WARNING", warned.GetStatus().GetState())
+	}
+	// Duplicate / lower warnedPercent rejected by CAS guard.
+	if _, err := s.MarkBudgetWarnedCAS(ctx, "default", "b-warn", warned.GetStatus().GetVersion(), 50, 5*time.Second, nil); !errors.Is(err, store.ErrVersionMismatch) {
+		t.Fatalf("duplicate MarkBudgetWarnedCAS err = %v, want ErrVersionMismatch", err)
+	}
+	openWins, err := s.ListOpenActiveWindows(ctx)
+	if err != nil || len(openWins) != 1 || openWins[0].NextTriggerAt == nil || !openWins[0].NextTriggerAt.Equal(clk.Now().Add(3*time.Second)) {
+		t.Fatalf("open window after 50%% warn = %+v, want NextTriggerAt = T0+8s", openWins)
+	}
+
+	// Advance to 10s (past 80% and 100%) -> MarkBudgetExhaustedCAS(closeWindow=false) keeps window OPEN and clears NextTriggerAt.
+	clk.Advance(5 * time.Second)
+	due, err = s.ClaimDueBudgets(ctx, 16, 10*time.Second)
+	if err != nil || len(due) != 1 || due[0].BudgetState != v1alpha1.BudgetState_BUDGET_STATE_WARNING || due[0].WarnedPercent != 50 {
+		t.Fatalf("expected WARNING claim at 10s, got %+v, %v", due, err)
+	}
+	exWarnOnly, err := s.MarkBudgetExhaustedCAS(ctx, "default", "b-warn", warned.GetStatus().GetVersion(), "t-warn", "actor-warn", false, nil,
+		&v1alpha1.Condition{Type: v1alpha1.BudgetConditionWithinLimits, Status: "False", Reason: v1alpha1.BudgetReasonExhausted, Message: "warnonly exhausted"})
+	if err != nil {
+		t.Fatalf("MarkBudgetExhaustedCAS(closeWindow=false): %v", err)
+	}
+	if exWarnOnly.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED || exWarnOnly.GetStatus().GetUsage().GetActiveDuration().AsDuration() != 10*time.Second {
+		t.Fatalf("unexpected WarnOnly exhausted status: %+v", exWarnOnly.GetStatus())
+	}
+	openWins, err = s.ListOpenActiveWindows(ctx)
+	if err != nil || len(openWins) != 1 || openWins[0].NextTriggerAt != nil {
+		t.Fatalf("expected window STILL OPEN with NextTriggerAt=nil after WarnOnly exhaust, got %+v, %v", openWins, err)
+	}
+	// Zero 1s re-claim spin after WarnOnly exhaustion.
+	clk.Advance(5 * time.Second)
+	if dueAgain, err := s.ClaimDueBudgets(ctx, 16, 10*time.Second); err != nil || len(dueAgain) != 0 {
+		t.Fatalf("expected 0 due claims after WarnOnly exhaustion, got %+v, %v", dueAgain, err)
+	}
+
+	// Escalation EXHAUSTED -> EXHAUSTED with closeWindow=true must succeed and close the window!
+	exEscalated, err := s.MarkBudgetExhaustedCAS(ctx, "default", "b-warn", exWarnOnly.GetStatus().GetVersion(), "t-warn", "actor-warn", true,
+		&v1alpha1.Condition{Type: v1alpha1.ConditionWithinBudget, Status: "False", Reason: v1alpha1.ReasonBudgetExhausted},
+		&v1alpha1.Condition{Type: v1alpha1.BudgetConditionWithinLimits, Status: "False", Reason: v1alpha1.BudgetReasonExhausted})
+	if err != nil {
+		t.Fatalf("MarkBudgetExhaustedCAS(EXHAUSTED->EXHAUSTED escalation): %v", err)
+	}
+	if exEscalated.GetStatus().GetUsage().GetActiveDuration().AsDuration() != 15*time.Second {
+		t.Fatalf("escalated final usage = %v, want 15s", exEscalated.GetStatus().GetUsage().GetActiveDuration().AsDuration())
+	}
+	if openWins, err := s.ListOpenActiveWindows(ctx); err != nil || len(openWins) != 0 {
+		t.Fatalf("expected 0 open windows after escalation closeWindow=true, got %+v, %v", openWins, err)
 	}
 }

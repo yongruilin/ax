@@ -25,8 +25,9 @@ import (
 
 // schema creates every table, column, and index the store needs — including
 // tasks, workspaces, gateways, models, locks, budgets, and actor_active_windows
-// (plus idempotent upgrades for pre-release tables such as shared/exclusive lock
-// columns) — so it is safe to run on every start and upgrades existing databases
+// (plus idempotent pre-release upgrades such as shared/exclusive lock columns,
+// budget warning threshold columns, and actor_active_windows.next_trigger_at)
+// — so it is safe to run on every start and upgrades existing databases
 // cleanly. Because pre-release constraint upgrades (such as locks moving from
 // PRIMARY KEY (key) to PRIMARY KEY (key, token)) are not backward-compatible
 // with older main replicas' SQL, stop existing ax-server replicas before

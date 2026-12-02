@@ -996,3 +996,355 @@ func TestServer_CreateBudgetHandlesConcurrentDeleteTaskFreeze(t *testing.T) {
 		t.Fatalf("returned budget state = %v, want INACTIVE", got.GetStatus().GetState())
 	}
 }
+
+type unsupportedDimensionCollector struct {
+	usage.Collector
+}
+
+func (u *unsupportedDimensionCollector) SupportsDimension(string) bool { return false }
+
+func TestServer_UnsupportedDimensionFailsFastWithFailedPrecondition(t *testing.T) {
+	ctx := t.Context()
+	st := memory.NewStore()
+	sub := substratetest.NewServer(t)
+	col := &unsupportedDimensionCollector{Collector: usage.NewLocalCollector(st)}
+	srv := server.NewServer(st, newTestTaskManager(sub), server.Options{UsageCollector: col})
+
+	if _, err := srv.CreateBudget(ctx, &v1alpha1.CreateBudgetRequest{
+		Budget: testBudgetManifest("b-unsupported", "t-1", 10*time.Second),
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("CreateBudget(unsupported dimension) = %v, want FailedPrecondition", err)
+	}
+	if _, err := st.GetBudget(ctx, "default", "b-unsupported"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("failed CreateBudget must not persist row, got err=%v", err)
+	}
+
+	// Pre-seed a budget directly in store, then verify UpdateBudget also fails fast.
+	if _, _, err := st.CreateBudgetAndPin(ctx, testBudgetManifest("b-existing", "t-1", 10*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.UpdateBudget(ctx, &v1alpha1.UpdateBudgetRequest{
+		Budget: testBudgetManifest("b-existing", "t-1", 20*time.Second),
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("UpdateBudget(unsupported dimension) = %v, want FailedPrecondition", err)
+	}
+}
+
+func TestServer_SoftWarningCreateTopUpResetAndSpecEdit(t *testing.T) {
+	ctx := t.Context()
+	clk := newFakeClock(time.Date(2026, 12, 2, 13, 0, 0, 0, time.UTC))
+	st := memory.NewStoreWithClock(clk.Now)
+	locker := lock.NewMemoryLocker()
+	sub := substratetest.NewServer(t)
+	collector := usage.NewLocalCollector(st)
+	ctrl := budget.NewController(st, locker, collector, sub.Client(), budget.Options{Clock: clk.Now})
+	srv := server.NewServer(st, newTestTaskManager(sub), server.Options{
+		Locker:           locker,
+		UsageCollector:   collector,
+		BudgetController: ctrl,
+	})
+
+	// Create and run task for 6s before attaching a 10s budget with warnAtPercent: [50, 80].
+	if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: testTaskManifest("t-warn-srv")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Atespace: "default", Name: "t-warn-srv"}); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(6 * time.Second)
+
+	bIn := testBudgetManifest("b-warn-srv", "t-warn-srv", 10*time.Second)
+	bIn.Spec.WarnAtPercent = []int32{50, 80}
+	created, err := srv.CreateBudget(ctx, &v1alpha1.CreateBudgetRequest{Budget: bIn})
+	if err != nil {
+		t.Fatalf("CreateBudget: %v", err)
+	}
+	if created.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_WARNING {
+		t.Fatalf("CreateBudget on 60%%-used task state = %v, want WARNING", created.GetStatus().GetState())
+	}
+	if cond := findCondition(created.GetStatus().GetConditions(), v1alpha1.BudgetConditionWithinLimits); cond == nil || cond.GetStatus() != "True" || cond.GetReason() != v1alpha1.BudgetReasonWarning {
+		t.Fatalf("WithinLimits condition = %+v, want True/Warning", cond)
+	}
+	if wp, err := st.GetBudgetWarnedPercent(ctx, "default", "b-warn-srv"); err != nil || wp != 50 {
+		t.Fatalf("warned_percent = (%d, %v), want 50", wp, err)
+	}
+
+	// Top-up to 30s (6s/30s = 20% < 50%): flips WARNING -> ACTIVE and resets warned_percent = 0.
+	bTopUp := testBudgetManifest("b-warn-srv", "t-warn-srv", 30*time.Second)
+	bTopUp.Spec.WarnAtPercent = []int32{50, 80}
+	afterTopUp, err := srv.UpdateBudget(ctx, &v1alpha1.UpdateBudgetRequest{Budget: bTopUp})
+	if err != nil {
+		t.Fatalf("UpdateBudget(30s): %v", err)
+	}
+	if afterTopUp.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_ACTIVE {
+		t.Fatalf("state after top-up = %v, want ACTIVE", afterTopUp.GetStatus().GetState())
+	}
+	if wp, err := st.GetBudgetWarnedPercent(ctx, "default", "b-warn-srv"); err != nil || wp != 0 {
+		t.Fatalf("warned_percent after top-up = (%d, %v), want 0", wp, err)
+	}
+
+	// Lower warnAtPercent to [20, 80] without changing limit (6s/30s = 20%): flips ACTIVE -> WARNING.
+	bEdit := testBudgetManifest("b-warn-srv", "t-warn-srv", 30*time.Second)
+	bEdit.Spec.WarnAtPercent = []int32{20, 80}
+	afterEdit, err := srv.UpdateBudget(ctx, &v1alpha1.UpdateBudgetRequest{Budget: bEdit})
+	if err != nil {
+		t.Fatalf("UpdateBudget(warnAt=[20,80]): %v", err)
+	}
+	if afterEdit.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_WARNING {
+		t.Fatalf("state after lowering threshold = %v, want WARNING", afterEdit.GetStatus().GetState())
+	}
+
+	// Remove warnAtPercent while in WARNING -> flips back to ACTIVE.
+	bNoWarn := testBudgetManifest("b-warn-srv", "t-warn-srv", 30*time.Second)
+	afterClear, err := srv.UpdateBudget(ctx, &v1alpha1.UpdateBudgetRequest{Budget: bNoWarn})
+	if err != nil {
+		t.Fatalf("UpdateBudget(clear warnAt): %v", err)
+	}
+	if afterClear.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_ACTIVE {
+		t.Fatalf("state after clearing warnAtPercent = %v, want ACTIVE", afterClear.GetStatus().GetState())
+	}
+
+	// Exhaust at 10s (advance 4.5s -> 10.5s total), then top up to 12s (87.5%) with [20, 80, 90]:
+	// lands in WARNING with warned_percent=80 (re-arming 90%).
+	clk.Advance(4500 * time.Millisecond)
+	bExhaust := testBudgetManifest("b-warn-srv", "t-warn-srv", 10*time.Second)
+	bExhaust.Spec.WarnAtPercent = []int32{20, 80, 90}
+	ex, err := srv.UpdateBudget(ctx, &v1alpha1.UpdateBudgetRequest{Budget: bExhaust})
+	if err != nil || ex.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED {
+		t.Fatalf("exhaust update = (%+v, %v), want EXHAUSTED", ex.GetStatus(), err)
+	}
+	bTop12 := testBudgetManifest("b-warn-srv", "t-warn-srv", 12*time.Second)
+	bTop12.Spec.WarnAtPercent = []int32{20, 80, 90}
+	top12, err := srv.UpdateBudget(ctx, &v1alpha1.UpdateBudgetRequest{Budget: bTop12})
+	if err != nil {
+		t.Fatalf("UpdateBudget(12s): %v", err)
+	}
+	if top12.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_WARNING {
+		t.Fatalf("state after 10.5s/12s top-up = %v, want WARNING", top12.GetStatus().GetState())
+	}
+	if wp, err := st.GetBudgetWarnedPercent(ctx, "default", "b-warn-srv"); err != nil || wp != 80 {
+		t.Fatalf("warned_percent after 10.5s/12s top-up = (%d, %v), want 80", wp, err)
+	}
+}
+
+func TestServer_WarnOnlyNonBlockingResumeAndActionTransitions(t *testing.T) {
+	ctx := t.Context()
+	clk := newFakeClock(time.Date(2026, 12, 2, 14, 0, 0, 0, time.UTC))
+	st := memory.NewStoreWithClock(clk.Now)
+	locker := lock.NewMemoryLocker()
+	sub := substratetest.NewServer(t)
+	collector := usage.NewLocalCollector(st)
+	holder := &recordingHolder{}
+	ctrl := budget.NewController(st, locker, collector, sub.Client(), budget.Options{
+		Holder: holder,
+		Clock:  clk.Now,
+	})
+	srv := server.NewServer(st, newTestTaskManager(sub), server.Options{
+		Locker:           locker,
+		UsageCollector:   collector,
+		BudgetController: ctrl,
+	})
+
+	if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: testTaskManifest("t-wo")}); err != nil {
+		t.Fatal(err)
+	}
+	// 1. Create 0s WarnOnly budget -> exhausts immediately without blocking ResumeTask or calling Hold.
+	bZeroWO := testBudgetManifest("b-wo", "t-wo", 0)
+	bZeroWO.Spec.Action = v1alpha1.BudgetActionWarnOnly
+	created, err := srv.CreateBudget(ctx, &v1alpha1.CreateBudgetRequest{Budget: bZeroWO})
+	if err != nil {
+		t.Fatalf("CreateBudget(0s WarnOnly): %v", err)
+	}
+	if created.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED {
+		t.Fatalf("state = %v, want EXHAUSTED", created.GetStatus().GetState())
+	}
+	if holder.holdCount() != 0 {
+		t.Fatalf("WarnOnly must not hold actor, got %d holds", holder.holdCount())
+	}
+
+	// ResumeTask MUST SUCCEED while WarnOnly budget is EXHAUSTED!
+	resumed, err := srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Atespace: "default", Name: "t-wo"})
+	if err != nil {
+		t.Fatalf("ResumeTask with EXHAUSTED WarnOnly budget failed: %v", err)
+	}
+	if resumed.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_RUNNING {
+		t.Fatalf("task state = %v, want RUNNING", resumed.GetStatus().GetState())
+	}
+	if cond := findCondition(resumed.GetStatus().GetConditions(), v1alpha1.ConditionWithinBudget); cond != nil {
+		t.Fatalf("WarnOnly must not set WithinBudget on task: %+v", cond)
+	}
+
+	// Advance 5s and verify live usage ticks past 0s while EXHAUSTED.
+	clk.Advance(5 * time.Second)
+	gotLive, err := srv.GetBudget(ctx, &v1alpha1.GetBudgetRequest{Atespace: "default", Name: "b-wo"})
+	if err != nil || gotLive.GetStatus().GetUsage().GetActiveDuration().AsDuration() != 5*time.Second {
+		t.Fatalf("GetBudget(WarnOnly running) = (%v, %v), want 5s", gotLive.GetStatus().GetUsage(), err)
+	}
+
+	// 2. Escalate WarnOnly -> Suspend on an already-EXHAUSTED budget (newLimit 4s <= 5s usage):
+	// MUST immediately hold, suspend, close window, set WithinBudget=False, and block ResumeTask!
+	bEscalate := testBudgetManifest("b-wo", "t-wo", 4*time.Second)
+	bEscalate.Spec.Action = v1alpha1.BudgetActionSuspend
+	escalated, err := srv.UpdateBudget(ctx, &v1alpha1.UpdateBudgetRequest{Budget: bEscalate})
+	if err != nil {
+		t.Fatalf("UpdateBudget(WarnOnly->Suspend): %v", err)
+	}
+	if escalated.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED {
+		t.Fatalf("escalated state = %v, want EXHAUSTED", escalated.GetStatus().GetState())
+	}
+	if holder.holdCount() != 1 {
+		t.Fatalf("expected 1 Hold on WarnOnly->Suspend escalation, got %d", holder.holdCount())
+	}
+	taskAfterEsc, err := srv.GetTask(ctx, &v1alpha1.GetTaskRequest{Atespace: "default", Name: "t-wo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if taskAfterEsc.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_SUSPENDED {
+		t.Fatalf("task state after WarnOnly->Suspend = %v, want SUSPENDED", taskAfterEsc.GetStatus().GetState())
+	}
+	if cond := findCondition(taskAfterEsc.GetStatus().GetConditions(), v1alpha1.ConditionWithinBudget); cond == nil || cond.GetStatus() != "False" {
+		t.Fatalf("expected WithinBudget=False after escalation, got %+v", cond)
+	}
+	if _, err := srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Atespace: "default", Name: "t-wo"}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("ResumeTask after WarnOnly->Suspend = %v, want FailedPrecondition", err)
+	}
+
+	// 3. De-escalate Suspend -> WarnOnly on an already-EXHAUSTED budget (newLimit 4s <= 5s usage):
+	// Stays EXHAUSTED, releases hold, clears WithinBudget, does NOT auto-resume, explicit ResumeTask succeeds!
+	releasesBefore := holder.releaseCount()
+	bDeescalate := testBudgetManifest("b-wo", "t-wo", 4*time.Second)
+	bDeescalate.Spec.Action = v1alpha1.BudgetActionWarnOnly
+	deescalated, err := srv.UpdateBudget(ctx, &v1alpha1.UpdateBudgetRequest{Budget: bDeescalate})
+	if err != nil {
+		t.Fatalf("UpdateBudget(Suspend->WarnOnly): %v", err)
+	}
+	if deescalated.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED {
+		t.Fatalf("de-escalated state = %v, want EXHAUSTED", deescalated.GetStatus().GetState())
+	}
+	if holder.releaseCount() != releasesBefore+1 {
+		t.Fatalf("expected Holder.Release on Suspend->WarnOnly (got %d, want %d)", holder.releaseCount(), releasesBefore+1)
+	}
+	taskAfterDeesc, err := srv.GetTask(ctx, &v1alpha1.GetTaskRequest{Atespace: "default", Name: "t-wo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if taskAfterDeesc.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_SUSPENDED {
+		t.Fatalf("Suspend->WarnOnly must NOT auto-resume, got %v", taskAfterDeesc.GetStatus().GetState())
+	}
+	if cond := findCondition(taskAfterDeesc.GetStatus().GetConditions(), v1alpha1.ConditionWithinBudget); cond != nil {
+		t.Fatalf("expected WithinBudget cleared on Suspend->WarnOnly, got %+v", cond)
+	}
+	resumedAgain, err := srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Atespace: "default", Name: "t-wo"})
+	if err != nil || resumedAgain.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_RUNNING {
+		t.Fatalf("ResumeTask after Suspend->WarnOnly = (%v, %v), want RUNNING", resumedAgain.GetStatus(), err)
+	}
+
+	// 4. Pass-2 WarnOnly trip during ResumeTask (ACTIVE budget where liveUsage >= limit when ResumeTask runs):
+	// Marks EXHAUSTED non-blocking and lets ResumeTask succeed.
+	// Pre-create unbound 0s WarnOnly budget -> Task create pins it (stays ACTIVE until ResumeTask or sweep).
+	bPass2 := testBudgetManifest("b-wo-pass2", "t-wo-p2", 0)
+	bPass2.Spec.Action = v1alpha1.BudgetActionWarnOnly
+	if _, err := srv.CreateBudget(ctx, &v1alpha1.CreateBudgetRequest{Budget: bPass2}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: testTaskManifest("t-wo-p2")}); err != nil {
+		t.Fatal(err)
+	}
+	resP2, err := srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Atespace: "default", Name: "t-wo-p2"})
+	if err != nil || resP2.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_RUNNING {
+		t.Fatalf("ResumeTask Pass-2 WarnOnly = (%v, %v), want RUNNING", resP2.GetStatus(), err)
+	}
+	bP2After, err := srv.GetBudget(ctx, &v1alpha1.GetBudgetRequest{Atespace: "default", Name: "b-wo-pass2"})
+	if err != nil || bP2After.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED {
+		t.Fatalf("b-wo-pass2 after Pass-2 ResumeTask = (%v, %v), want EXHAUSTED", bP2After.GetStatus(), err)
+	}
+}
+
+func TestServer_WarnOnlyToSuspendTransientErrorConvergesViaExpirySweep(t *testing.T) {
+	ctx := t.Context()
+	clk := newFakeClock(time.Date(2026, 12, 2, 15, 0, 0, 0, time.UTC))
+	st := memory.NewStoreWithClock(clk.Now)
+	locker := lock.NewMemoryLocker()
+	sub := substratetest.NewServer(t)
+	collector := usage.NewLocalCollector(st)
+	holder := &recordingHolder{}
+	ctrl := budget.NewController(st, locker, collector, sub.Client(), budget.Options{
+		ExpiryInterval:    15 * time.Millisecond,
+		ReconcileInterval: time.Hour,
+		Holder:            holder,
+		Clock:             clk.Now,
+	})
+	srv := server.NewServer(st, newTestTaskManager(sub), server.Options{
+		Locker:           locker,
+		UsageCollector:   collector,
+		BudgetController: ctrl,
+	})
+
+	if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: testTaskManifest("t-esc-retry")}); err != nil {
+		t.Fatal(err)
+	}
+	bWO := testBudgetManifest("b-esc-retry", "t-esc-retry", 0)
+	bWO.Spec.Action = v1alpha1.BudgetActionWarnOnly
+	bWO.Spec.WarnAtPercent = []int32{50}
+	if _, err := srv.CreateBudget(ctx, &v1alpha1.CreateBudgetRequest{Budget: bWO}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Atespace: "default", Name: "t-esc-retry"}); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(5 * time.Second)
+
+	// Inject a transient Hold failure during WarnOnly -> Suspend escalation.
+	holder.mu.Lock()
+	holder.holdErr = errors.New("transient hold error")
+	holder.mu.Unlock()
+
+	bSuspend := testBudgetManifest("b-esc-retry", "t-esc-retry", 4*time.Second)
+	bSuspend.Spec.Action = v1alpha1.BudgetActionSuspend
+	bSuspend.Spec.WarnAtPercent = []int32{50}
+	if _, err := srv.UpdateBudget(ctx, &v1alpha1.UpdateBudgetRequest{Budget: bSuspend}); status.Code(err) != codes.Internal {
+		t.Fatalf("UpdateBudget(transient Hold error) = %v, want Internal", err)
+	}
+
+	// Budget must remain ACTIVE (not stuck EXHAUSTED with next_threshold_ms=NULL)
+	// with warned_percent=100, and ClaimDueBudgets must claim it immediately!
+	mid, err := st.GetBudget(ctx, "default", "b-esc-retry")
+	if err != nil || mid.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_ACTIVE {
+		t.Fatalf("budget after transient escalation error = (%+v, %v), want ACTIVE", mid.GetStatus(), err)
+	}
+	if wp, err := st.GetBudgetWarnedPercent(ctx, "default", "b-esc-retry"); err != nil || wp != 100 {
+		t.Fatalf("warned_percent after transient escalation error = (%d, %v), want 100", wp, err)
+	}
+	due, err := st.ClaimDueBudgets(ctx, 16, 10*time.Second)
+	if err != nil || len(due) != 1 || due[0].BudgetName != "b-esc-retry" {
+		t.Fatalf("ClaimDueBudgets after transient escalation error = (%+v, %v), want [b-esc-retry]", due, err)
+	}
+	if err := st.ReleaseDueBudgetClaim(ctx, "default", "b-esc-retry"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Clear transient error and start expiry loop: controller must converge
+	// automatically to EXHAUSTED + SUSPENDED without requiring another UpdateBudget.
+	holder.mu.Lock()
+	holder.holdErr = nil
+	holder.mu.Unlock()
+
+	ctrl.Start(ctx)
+	t.Cleanup(func() { _ = ctrl.Shutdown(context.Background()) })
+	ctrl.TriggerExpiry()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		bGot, bErr := srv.GetBudget(ctx, &v1alpha1.GetBudgetRequest{Atespace: "default", Name: "b-esc-retry"})
+		tGot, tErr := srv.GetTask(ctx, &v1alpha1.GetTaskRequest{Atespace: "default", Name: "t-esc-retry"})
+		if bErr == nil && tErr == nil &&
+			bGot.GetStatus().GetState() == v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED &&
+			tGot.GetStatus().GetState() == v1alpha1.TaskState_TASK_STATE_SUSPENDED {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	bFinal, _ := srv.GetBudget(ctx, &v1alpha1.GetBudgetRequest{Atespace: "default", Name: "b-esc-retry"})
+	tFinal, _ := srv.GetTask(ctx, &v1alpha1.GetTaskRequest{Atespace: "default", Name: "t-esc-retry"})
+	t.Fatalf("timed out waiting for expiry convergence after transient escalation error: budget=%v task=%v", bFinal.GetStatus().GetState(), tFinal.GetStatus().GetState())
+}

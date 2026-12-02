@@ -906,6 +906,7 @@ func TestFormatBudgetState(t *testing.T) {
 		want  string
 	}{
 		{v1alpha1.BudgetState_BUDGET_STATE_ACTIVE, "Active"},
+		{v1alpha1.BudgetState_BUDGET_STATE_WARNING, "Warning"},
 		{v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED, "Exhausted"},
 		{v1alpha1.BudgetState_BUDGET_STATE_INACTIVE, "Inactive"},
 		{v1alpha1.BudgetState_BUDGET_STATE_UNSPECIFIED, "Unknown"},
@@ -918,5 +919,96 @@ func TestFormatBudgetState(t *testing.T) {
 	}
 	if got := v1alpha1.FormatBudgetState(nil); got != "Unknown" {
 		t.Errorf("FormatBudgetState(nil) = %q, want Unknown", got)
+	}
+}
+
+func TestEffectiveBudgetAction(t *testing.T) {
+	tests := []struct {
+		name   string
+		budget *v1alpha1.Budget
+		want   string
+	}{
+		{name: "nil budget", budget: nil, want: v1alpha1.BudgetActionSuspend},
+		{name: "omitted action defaults to Suspend", budget: &v1alpha1.Budget{Spec: &v1alpha1.BudgetSpec{}}, want: v1alpha1.BudgetActionSuspend},
+		{name: "explicit Suspend", budget: &v1alpha1.Budget{Spec: &v1alpha1.BudgetSpec{Action: v1alpha1.BudgetActionSuspend}}, want: v1alpha1.BudgetActionSuspend},
+		{name: "explicit WarnOnly", budget: &v1alpha1.Budget{Spec: &v1alpha1.BudgetSpec{Action: v1alpha1.BudgetActionWarnOnly}}, want: v1alpha1.BudgetActionWarnOnly},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := v1alpha1.EffectiveBudgetAction(tc.budget); got != tc.want {
+				t.Errorf("EffectiveBudgetAction() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBudget_WarnAtPercentAndAction_YAML(t *testing.T) {
+	src := `
+apiVersion: ax.io/v1alpha1
+kind: Budget
+metadata:
+  name: b-warn
+  atespace: default
+spec:
+  target:
+    task:
+      name: my-task
+  limits:
+    activeDuration: "10s"
+  warnAtPercent: [80, 50]
+  action: WarnOnly
+status:
+  state: BUDGET_STATE_WARNING
+  targetUid: uid-123
+  version: 2
+`
+	var b v1alpha1.Budget
+	if err := yaml.Unmarshal([]byte(src), &b); err != nil {
+		t.Fatalf("yaml.Unmarshal: %v", err)
+	}
+	wantWarn := []int32{80, 50}
+	if got := b.GetSpec().GetWarnAtPercent(); len(got) != 2 || got[0] != wantWarn[0] || got[1] != wantWarn[1] {
+		t.Fatalf("warnAtPercent = %v, want %v (order preserved)", got, wantWarn)
+	}
+	if got := b.GetSpec().GetAction(); got != v1alpha1.BudgetActionWarnOnly {
+		t.Fatalf("action = %q, want %q", got, v1alpha1.BudgetActionWarnOnly)
+	}
+	if got := b.GetStatus().GetState(); got != v1alpha1.BudgetState_BUDGET_STATE_WARNING {
+		t.Fatalf("state = %v, want BUDGET_STATE_WARNING", got)
+	}
+
+	out, err := yaml.Marshal(&b)
+	if err != nil {
+		t.Fatalf("yaml.Marshal: %v", err)
+	}
+	for _, want := range []string{"warnAtPercent:", "action: WarnOnly", "state: BUDGET_STATE_WARNING"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("marshaled YAML missing %q:\n%s", want, out)
+		}
+	}
+	var back v1alpha1.Budget
+	if err := yaml.Unmarshal(out, &back); err != nil {
+		t.Fatalf("round trip unmarshal: %v", err)
+	}
+	if !proto.Equal(&b, &back) {
+		t.Errorf("round trip changed budget:\n%s", out)
+	}
+
+	// Strict decoding rejects unconfigured limit dimensions such as costUsd.
+	costYAML := `
+apiVersion: ax.io/v1alpha1
+kind: Budget
+metadata:
+  name: b-cost
+spec:
+  target:
+    task:
+      name: my-task
+  limits:
+    costUsd: 5.0
+`
+	var rejected v1alpha1.Budget
+	if err := yaml.Unmarshal([]byte(costYAML), &rejected); err == nil || !strings.Contains(err.Error(), "costUsd") {
+		t.Errorf("expected strict YAML decode to reject costUsd, got err=%v", err)
 	}
 }

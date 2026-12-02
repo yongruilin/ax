@@ -51,6 +51,12 @@ func TestLocalCollector_UnbudgetedAndSessionUsage(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
 	st := memory.NewStoreWithClock(clk.Now)
 	col := usage.NewLocalCollector(st)
+	if !col.SupportsDimension(usage.DimensionActiveDuration) {
+		t.Fatalf("LocalCollector must support %q", usage.DimensionActiveDuration)
+	}
+	if col.SupportsDimension("cost_usd") {
+		t.Fatalf("LocalCollector must not claim support for unconfigured dimension cost_usd")
+	}
 
 	// Unseen actor returns zero record with as_of.
 	rec, err := col.GetUsage(ctx, &v1alpha1.UsageKey{ActorUid: "unseen"})
@@ -127,6 +133,9 @@ func TestUsageServerAndRemoteCollector(t *testing.T) {
 		t.Fatalf("NewRemoteCollector: %v", err)
 	}
 	t.Cleanup(func() { _ = remote.Close() })
+	if !remote.SupportsDimension(usage.DimensionActiveDuration) || remote.SupportsDimension("cost_usd") {
+		t.Fatalf("unexpected RemoteCollector.SupportsDimension results")
+	}
 
 	// Valid GetUsage over gRPC.
 	got, err := remote.GetUsage(ctx, &v1alpha1.UsageKey{Atespace: "team-a", ActorUid: "actor-9"})

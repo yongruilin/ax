@@ -106,12 +106,15 @@ func TestPostgresBudget_PinConflictFreezeAndUsage(t *testing.T) {
 		t.Fatalf("ClaimDueBudgets during lease = %+v, %v; want []", dueAgain, err)
 	}
 
-	ex, err := s.MarkBudgetExhaustedCAS(ctx, "default", "b1", due[0].BudgetVersion, "task-pg", "pg-actor-1",
+	ex, err := s.MarkBudgetExhaustedCAS(ctx, "default", "b1", due[0].BudgetVersion, "task-pg", "pg-actor-1", true,
 		&v1alpha1.Condition{Type: v1alpha1.ConditionWithinBudget, Status: "False", Reason: v1alpha1.ReasonBudgetExhausted},
 		&v1alpha1.Condition{Type: v1alpha1.BudgetConditionWithinLimits, Status: "False", Reason: v1alpha1.BudgetReasonExhausted},
 	)
 	if err != nil || ex.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED {
 		t.Fatalf("MarkBudgetExhaustedCAS = %+v, %v", ex, err)
+	}
+	if wp, err := s.GetBudgetWarnedPercent(ctx, "default", "b1"); err != nil || wp != 100 {
+		t.Fatalf("GetBudgetWarnedPercent = (%d, %v), want (100, nil)", wp, err)
 	}
 
 	// Task must still have WorkspaceReady + WithinBudget.
@@ -133,5 +136,85 @@ func TestPostgresBudget_PinConflictFreezeAndUsage(t *testing.T) {
 	frozen, err := s.FreezeTaskBudgetsOnDelete(ctx, "default", "task-never-run", "pg-uid-2", "")
 	if err != nil || len(frozen) != 1 || frozen[0].GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_INACTIVE || frozen[0].GetStatus().GetTargetUid() != "pg-uid-2" {
 		t.Fatalf("FreezeTaskBudgetsOnDelete(empty actorUID) = %+v, %v", frozen, err)
+	}
+}
+
+func TestPostgresBudget_WarningAndWarnOnlyExhaustion(t *testing.T) {
+	s := openTest(t, Options{})
+	ctx := t.Context()
+
+	task := &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Atespace: "default", Name: "task-pg-warn", Uid: "pg-uid-warn"},
+		Spec:     &v1alpha1.TaskSpec{SessionId: "pg-sess-warn"},
+	}
+	if _, err := s.SaveTaskAndPinBudgets(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnsureActorWindow(ctx, "default", "pg-actor-warn", "task-pg-warn", "pg-uid-warn", "pg-sess-warn"); err != nil {
+		t.Fatal(err)
+	}
+
+	bSpec := newTestTaskBudget("default", "b-pg-warn", "task-pg-warn", 200*time.Millisecond)
+	bSpec.Spec.WarnAtPercent = []int32{50}
+	bSpec.Spec.Action = v1alpha1.BudgetActionWarnOnly
+	created, _, err := s.CreateBudgetAndPin(ctx, bSpec)
+	if err != nil {
+		t.Fatalf("CreateBudgetAndPin: %v", err)
+	}
+
+	// Open active window; wait past 50% (100ms) but before 100% (200ms).
+	if _, err := s.OpenActiveWindow(ctx, "default", "pg-actor-warn", "task-pg-warn", "pg-uid-warn", "pg-sess-warn"); err != nil {
+		t.Fatalf("OpenActiveWindow: %v", err)
+	}
+	time.Sleep(120 * time.Millisecond)
+
+	dueWarn, err := s.ClaimDueBudgets(ctx, 16, 10*time.Second)
+	if err != nil || len(dueWarn) != 1 || dueWarn[0].BudgetName != "b-pg-warn" || dueWarn[0].WarnedPercent != 0 {
+		t.Fatalf("ClaimDueBudgets(warn) = %+v, %v", dueWarn, err)
+	}
+	warned, err := s.MarkBudgetWarnedCAS(ctx, "default", "b-pg-warn", created.GetStatus().GetVersion(), 50, 120*time.Millisecond,
+		&v1alpha1.Condition{Type: v1alpha1.BudgetConditionWithinLimits, Status: "True", Reason: v1alpha1.BudgetReasonWarning, Message: "50% reached"})
+	if err != nil || warned.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_WARNING {
+		t.Fatalf("MarkBudgetWarnedCAS = (%+v, %v), want WARNING", warned.GetStatus(), err)
+	}
+	if wp, err := s.GetBudgetWarnedPercent(ctx, "default", "b-pg-warn"); err != nil || wp != 50 {
+		t.Fatalf("GetBudgetWarnedPercent = (%d, %v), want 50", wp, err)
+	}
+
+	// Wait past 100% (200ms total) -> ClaimDueBudgets claims WARNING row -> MarkBudgetExhaustedCAS(closeWindow=false).
+	time.Sleep(120 * time.Millisecond)
+	dueEx, err := s.ClaimDueBudgets(ctx, 16, 10*time.Second)
+	if err != nil || len(dueEx) != 1 || dueEx[0].BudgetState != v1alpha1.BudgetState_BUDGET_STATE_WARNING || dueEx[0].WarnedPercent != 50 {
+		t.Fatalf("ClaimDueBudgets(exhaust from WARNING) = %+v, %v", dueEx, err)
+	}
+	exWO, err := s.MarkBudgetExhaustedCAS(ctx, "default", "b-pg-warn", warned.GetStatus().GetVersion(), "task-pg-warn", "pg-actor-warn", false, nil,
+		&v1alpha1.Condition{Type: v1alpha1.BudgetConditionWithinLimits, Status: "False", Reason: v1alpha1.BudgetReasonExhausted, Message: "WarnOnly exhausted"})
+	if err != nil || exWO.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED {
+		t.Fatalf("MarkBudgetExhaustedCAS(closeWindow=false) = (%+v, %v)", exWO.GetStatus(), err)
+	}
+	if exWO.GetStatus().GetUsage().GetActiveDuration().AsDuration() < 200*time.Millisecond {
+		t.Fatalf("expected live usage snapshot >= 200ms via readEffectiveUsageTx, got %v", exWO.GetStatus().GetUsage().GetActiveDuration().AsDuration())
+	}
+	// Active window must stay OPEN with NextTriggerAt == nil (zero re-claim spin).
+	openWins, err := s.ListOpenActiveWindows(ctx)
+	if err != nil || len(openWins) != 1 || openWins[0].ActorUID != "pg-actor-warn" || openWins[0].NextTriggerAt != nil {
+		t.Fatalf("open windows after WarnOnly exhaustion = (%+v, %v), want open with NextTriggerAt=nil", openWins, err)
+	}
+	if dueNone, err := s.ClaimDueBudgets(ctx, 16, 10*time.Second); err != nil || len(dueNone) != 0 {
+		t.Fatalf("expected 0 due claims after WarnOnly exhaustion, got (%+v, %v)", dueNone, err)
+	}
+	if wp, err := s.GetBudgetWarnedPercent(ctx, "default", "b-pg-warn"); err != nil || wp != 100 {
+		t.Fatalf("GetBudgetWarnedPercent after exhaustion = (%d, %v), want 100", wp, err)
+	}
+
+	// Escalation EXHAUSTED -> EXHAUSTED with closeWindow=true succeeds and closes window.
+	exEsc, err := s.MarkBudgetExhaustedCAS(ctx, "default", "b-pg-warn", exWO.GetStatus().GetVersion(), "task-pg-warn", "pg-actor-warn", true,
+		&v1alpha1.Condition{Type: v1alpha1.ConditionWithinBudget, Status: "False", Reason: v1alpha1.ReasonBudgetExhausted},
+		&v1alpha1.Condition{Type: v1alpha1.BudgetConditionWithinLimits, Status: "False", Reason: v1alpha1.BudgetReasonExhausted})
+	if err != nil || exEsc.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED {
+		t.Fatalf("MarkBudgetExhaustedCAS(escalation closeWindow=true) = (%+v, %v)", exEsc.GetStatus(), err)
+	}
+	if openAfter, err := s.ListOpenActiveWindows(ctx); err != nil || len(openAfter) != 0 {
+		t.Fatalf("expected 0 open windows after escalation, got (%+v, %v)", openAfter, err)
 	}
 }

@@ -22,9 +22,17 @@ import (
 	"github.com/google/ax/pkg/apis/v1alpha1"
 )
 
+// DimensionActiveDuration is the low-cardinality budget/usage dimension name
+// for active execution duration limits.
+const DimensionActiveDuration = "active_duration"
+
 // Collector reads policy-agnostic active-duration usage telemetry for actors
 // and sessions, regardless of whether any Budget is attached.
 type Collector interface {
 	GetUsage(ctx context.Context, key *v1alpha1.UsageKey) (*v1alpha1.UsageRecord, error)
 	BatchGetUsage(ctx context.Context, keys []*v1alpha1.UsageKey) ([]*v1alpha1.UsageRecord, error)
+	// SupportsDimension reports whether this collector can measure the named
+	// budget limit dimension (for example DimensionActiveDuration). CreateBudget
+	// and UpdateBudget fail fast with FailedPrecondition when false.
+	SupportsDimension(dimension string) bool
 }

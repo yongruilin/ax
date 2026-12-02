@@ -54,6 +54,16 @@ func TestValidateCreateBudgetRequest(t *testing.T) {
 		b.Spec.Limits = limits
 		return &v1alpha1.CreateBudgetRequest{Budget: b}
 	}
+	withWarnAt := func(pcts ...int32) *v1alpha1.CreateBudgetRequest {
+		b := validBudget()
+		b.Spec.WarnAtPercent = pcts
+		return &v1alpha1.CreateBudgetRequest{Budget: b}
+	}
+	withAction := func(action string) *v1alpha1.CreateBudgetRequest {
+		b := validBudget()
+		b.Spec.Action = action
+		return &v1alpha1.CreateBudgetRequest{Budget: b}
+	}
 
 	tests := []struct {
 		name string
@@ -152,6 +162,63 @@ func TestValidateCreateBudgetRequest(t *testing.T) {
 			name: "active_duration invalid protobuf nanos",
 			req:  withLimits(&v1alpha1.BudgetLimits{ActiveDuration: &durationpb.Duration{Seconds: 10, Nanos: -5}}),
 			want: field.ErrorList{field.Invalid(root.Child("spec", "limits", "active_duration"), nil, "")},
+		},
+		{
+			name: "valid warn_at_percent single",
+			req:  withWarnAt(80),
+		},
+		{
+			name: "valid warn_at_percent bounds and unsorted",
+			req:  withWarnAt(99, 50, 1),
+		},
+		{
+			name: "valid warn_at_percent max 10 items",
+			req:  withWarnAt(10, 20, 30, 40, 50, 60, 70, 80, 90, 95),
+		},
+		{
+			name: "warn_at_percent exceeds 10 items",
+			req:  withWarnAt(5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 95),
+			want: field.ErrorList{field.TooMany(root.Child("spec", "warn_at_percent"), 11, 10).WithOrigin("maxItems")},
+		},
+		{
+			name: "warn_at_percent out of range zero and 100",
+			req:  withWarnAt(0, 100),
+			want: field.ErrorList{
+				field.Invalid(root.Child("spec", "warn_at_percent").Index(0), nil, ""),
+				field.Invalid(root.Child("spec", "warn_at_percent").Index(1), nil, ""),
+			},
+		},
+		{
+			name: "warn_at_percent negative",
+			req:  withWarnAt(-5),
+			want: field.ErrorList{field.Invalid(root.Child("spec", "warn_at_percent").Index(0), nil, "")},
+		},
+		{
+			name: "warn_at_percent duplicates rejected",
+			req:  withWarnAt(80, 50, 80),
+			want: field.ErrorList{field.Duplicate(root.Child("spec", "warn_at_percent").Index(2), nil)},
+		},
+		{
+			name: "valid action omitted",
+			req:  withAction(""),
+		},
+		{
+			name: "valid action Suspend",
+			req:  withAction(v1alpha1.BudgetActionSuspend),
+		},
+		{
+			name: "valid action WarnOnly",
+			req:  withAction(v1alpha1.BudgetActionWarnOnly),
+		},
+		{
+			name: "invalid action unsupported value",
+			req:  withAction("Kill"),
+			want: field.ErrorList{field.NotSupported(root.Child("spec", "action"), "Kill", []string{v1alpha1.BudgetActionSuspend, v1alpha1.BudgetActionWarnOnly})},
+		},
+		{
+			name: "invalid action case sensitive",
+			req:  withAction("suspend"),
+			want: field.ErrorList{field.NotSupported(root.Child("spec", "action"), "suspend", []string{v1alpha1.BudgetActionSuspend, v1alpha1.BudgetActionWarnOnly})},
 		},
 	}
 

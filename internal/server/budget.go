@@ -26,6 +26,7 @@ import (
 	"github.com/google/ax/internal/apivalidation"
 	"github.com/google/ax/internal/budget"
 	"github.com/google/ax/internal/store"
+	"github.com/google/ax/internal/usage"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/codes"
@@ -91,6 +92,9 @@ func (s *Server) CreateBudget(ctx context.Context, req *v1alpha1.CreateBudgetReq
 	b := proto.Clone(req.Budget).(*v1alpha1.Budget)
 	if b.GetSpec().GetTarget().GetSession() != nil {
 		return nil, status.Error(codes.Unimplemented, "session-targeted budgets are not yet implemented")
+	}
+	if err := s.validateSupportedBudgetDimensions(b); err != nil {
+		return nil, err
 	}
 	b.ApiVersion = v1alpha1.APIVersion
 	b.Kind = v1alpha1.KindBudget
@@ -184,6 +188,13 @@ func (s *Server) CreateBudget(ctx context.Context, req *v1alpha1.CreateBudgetReq
 			}
 			return exhausted, nil
 		}
+		if highest := store.HighestCrossedWarnPercent(created.GetSpec().GetWarnAtPercent(), limit.Milliseconds(), liveUsage.Milliseconds()); highest > 0 {
+			warned, err := s.budgetController.WarnBudgetLocked(ctx, created, actorUID, limit, liveUsage, highest)
+			if err != nil {
+				return nil, status.Errorf(codes.Internal, "recording budget warning on create: %v", err)
+			}
+			return warned, nil
+		}
 	}
 
 	setBudgetUsage(created, liveUsage)
@@ -205,6 +216,9 @@ func (s *Server) UpdateBudget(ctx context.Context, req *v1alpha1.UpdateBudgetReq
 	in := proto.Clone(req.Budget).(*v1alpha1.Budget)
 	if in.GetSpec().GetTarget().GetSession() != nil {
 		return nil, status.Error(codes.Unimplemented, "session-targeted budgets are not yet implemented")
+	}
+	if err := s.validateSupportedBudgetDimensions(in); err != nil {
+		return nil, err
 	}
 	atespace := atespaceOrDefault(in.GetMetadata().GetAtespace())
 	name := in.GetMetadata().GetName()
@@ -233,6 +247,14 @@ func (s *Server) UpdateBudget(ctx context.Context, req *v1alpha1.UpdateBudgetReq
 	expectedVer := req.GetExpectedVersion()
 	if expectedVer > 0 && existing.GetStatus().GetVersion() != expectedVer {
 		return nil, status.Errorf(codes.Aborted, "budget %q version mismatch: expected %d, current %d", name, expectedVer, existing.GetStatus().GetVersion())
+	}
+
+	prevWarned, err := s.store.GetBudgetWarnedPercent(ctx, atespace, name)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, status.Errorf(codes.NotFound, "budget %q not found in atespace %q", name, atespace)
+		}
+		return nil, status.Errorf(codes.Internal, "reading budget warning state: %v", err)
 	}
 
 	targetUID := existing.GetStatus().GetTargetUid()
@@ -268,6 +290,8 @@ func (s *Server) UpdateBudget(ctx context.Context, req *v1alpha1.UpdateBudgetReq
 
 	oldLimit := existing.GetSpec().GetLimits().GetActiveDuration().AsDuration()
 	newLimit := in.GetSpec().GetLimits().GetActiveDuration().AsDuration()
+	oldAction := v1alpha1.EffectiveBudgetAction(existing)
+	newAction := v1alpha1.EffectiveBudgetAction(in)
 
 	next := proto.Clone(existing).(*v1alpha1.Budget)
 	next.Metadata = defaultMetadata(in.Metadata, existing.Metadata)
@@ -281,26 +305,30 @@ func (s *Server) UpdateBudget(ctx context.Context, req *v1alpha1.UpdateBudgetReq
 
 	switch {
 	case existingState == v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED && newLimit > liveUsage:
-		// Top-up above current usage: flip EXHAUSTED -> ACTIVE, clear
-		// WithinBudget if no other governing budget is exhausted, emit event.
-		// Explicitly NO auto-resume and NO ActorHolder.Release here!
-		next.Status.State = v1alpha1.BudgetState_BUDGET_STATE_ACTIVE
-		next.Status.Conditions = store.UpsertCondition(next.Status.Conditions, &v1alpha1.Condition{
-			Type:    v1alpha1.BudgetConditionWithinLimits,
-			Status:  "True",
-			Reason:  v1alpha1.BudgetReasonWithinLimits,
-			Message: "Within configured limits",
-		}, now)
-		updated, err := s.updateBudgetInStore(ctx, next, expectedVer)
+		// Top-up above current usage: flip EXHAUSTED -> ACTIVE or WARNING,
+		// clear WithinBudget if no other blocking budget is exhausted, emit
+		// topped_up (and warning only if highestCrossed > prevWarned).
+		// Explicitly NO auto-resume, and NO ActorHolder.Release for Suspend->Suspend!
+		var highest int32
+		if isBound {
+			highest = store.HighestCrossedWarnPercent(next.GetSpec().GetWarnAtPercent(), newLimit.Milliseconds(), liveUsage.Milliseconds())
+		}
+		applyNonExhaustedState(next, name, highest, newLimit, liveUsage, now)
+		updated, err := s.updateBudgetInStore(ctx, next, expectedVer, highest)
 		if err != nil {
 			return nil, err
 		}
 		if isBound {
-			otherExhausted, err := s.hasOtherExhaustedBudget(ctx, atespace, taskName, targetUID, name)
+			otherBlocking, err := s.hasOtherBlockingExhaustedBudget(ctx, atespace, taskName, targetUID, name)
 			if err != nil {
 				return nil, err
 			}
-			if !otherExhausted {
+			if !otherBlocking {
+				if oldAction == v1alpha1.BudgetActionSuspend && newAction == v1alpha1.BudgetActionWarnOnly {
+					if err := s.budgetController.Holder().Release(ctx, atespace, taskName, budget.HoldReasonBudget); err != nil {
+						return nil, status.Errorf(codes.Internal, "releasing budget hold for task %s/%s: %v", atespace, taskName, err)
+					}
+				}
 				if err := s.removeTaskCondition(ctx, atespace, taskName, v1alpha1.ConditionWithinBudget); err != nil && !errors.Is(err, store.ErrNotFound) {
 					return nil, status.Errorf(codes.Internal, "clearing WithinBudget condition for task %s/%s: %v", atespace, taskName, err)
 				}
@@ -308,29 +336,66 @@ func (s *Server) UpdateBudget(ctx context.Context, req *v1alpha1.UpdateBudgetReq
 			setBudgetUsage(updated, liveUsage)
 		}
 		s.budgetController.EmitToppedUp(ctx, updated, oldLimit, newLimit, liveUsage)
+		if isBound && highest > prevWarned {
+			s.budgetController.EmitWarning(ctx, updated, actorUID, highest, newLimit, liveUsage)
+		}
 		return updated, nil
 
 	case existingState == v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED:
-		// newLimit <= liveUsage: persist new limit, remain EXHAUSTED (overshoot-safe).
-		next.Status.Conditions = store.UpsertCondition(next.Status.Conditions, &v1alpha1.Condition{
-			Type:    v1alpha1.BudgetConditionWithinLimits,
-			Status:  "False",
-			Reason:  v1alpha1.BudgetReasonExhausted,
-			Message: fmt.Sprintf("Budget %q exhausted: active duration %s reached limit %s", name, liveUsage.Truncate(time.Millisecond), newLimit),
-		}, now)
-		updated, err := s.updateBudgetInStore(ctx, next, expectedVer)
+		// newLimit <= liveUsage: remain EXHAUSTED (overshoot-safe), handling
+		// mutable action transitions between WarnOnly and Suspend.
+		if isBound && oldAction == v1alpha1.BudgetActionWarnOnly && newAction == v1alpha1.BudgetActionSuspend {
+			// Escalating WarnOnly -> Suspend on an already-exhausted budget:
+			// flip state back to ACTIVE (keeping warned_percent=100 so no
+			// warning re-emits and next_threshold_ms=limitMs <= liveUsage)
+			// before persisting, then immediately enforce hard-stop. If Hold
+			// or SuspendActor fails transiently, the budget stays ACTIVE with
+			// an armed trigger so the 1s ClaimDueBudgets sweep automatically
+			// converges to EXHAUSTED + Suspended.
+			next.Status.State = v1alpha1.BudgetState_BUDGET_STATE_ACTIVE
+			updated, err := s.updateBudgetInStore(ctx, next, expectedVer, 100)
+			if err != nil {
+				return nil, err
+			}
+			exhausted, err := s.budgetController.ExhaustBudgetLocked(ctx, updated, taskName, actorUID, liveUsage)
+			if err != nil {
+				return nil, status.Errorf(codes.Internal, "enforcing hard-stop escalation on update: %v", err)
+			}
+			return exhausted, nil
+		}
+
+		next.Status.Conditions = store.UpsertCondition(next.Status.Conditions, exhaustedBudgetCondition(name, newAction, liveUsage, newLimit), now)
+		updated, err := s.updateBudgetInStore(ctx, next, expectedVer, 100)
 		if err != nil {
 			return nil, err
+		}
+		if isBound && oldAction == v1alpha1.BudgetActionSuspend && newAction == v1alpha1.BudgetActionWarnOnly {
+			// De-escalating Suspend -> WarnOnly on an exhausted budget: clear
+			// blocking task state if no other blocking budget remains (still NO
+			// auto-resume).
+			s.budgetController.ClearRecentlyExhausted(atespace, name)
+			otherBlocking, err := s.hasOtherBlockingExhaustedBudget(ctx, atespace, taskName, targetUID, name)
+			if err != nil {
+				return nil, err
+			}
+			if !otherBlocking {
+				if err := s.budgetController.Holder().Release(ctx, atespace, taskName, budget.HoldReasonBudget); err != nil {
+					return nil, status.Errorf(codes.Internal, "releasing budget hold for task %s/%s: %v", atespace, taskName, err)
+				}
+				if err := s.removeTaskCondition(ctx, atespace, taskName, v1alpha1.ConditionWithinBudget); err != nil && !errors.Is(err, store.ErrNotFound) {
+					return nil, status.Errorf(codes.Internal, "clearing WithinBudget condition for task %s/%s: %v", atespace, taskName, err)
+				}
+			}
 		}
 		if isBound {
 			setBudgetUsage(updated, liveUsage)
 		}
 		return updated, nil
 
-	case existingState == v1alpha1.BudgetState_BUDGET_STATE_ACTIVE && isBound && newLimit <= liveUsage:
-		// Tightening at or below current usage (including 0s): persist new limit,
-		// then immediately enforce exhaustion.
-		updated, err := s.updateBudgetInStore(ctx, next, expectedVer)
+	case (existingState == v1alpha1.BudgetState_BUDGET_STATE_ACTIVE || existingState == v1alpha1.BudgetState_BUDGET_STATE_WARNING) && isBound && newLimit <= liveUsage:
+		// Tightening at or below current usage (including 0s): persist new spec,
+		// then immediately enforce exhaustion (respecting newAction).
+		updated, err := s.updateBudgetInStore(ctx, next, expectedVer, prevWarned)
 		if err != nil {
 			return nil, err
 		}
@@ -341,14 +406,23 @@ func (s *Server) UpdateBudget(ctx context.Context, req *v1alpha1.UpdateBudgetReq
 		return exhausted, nil
 
 	default:
-		// ACTIVE and (unbound or newLimit > liveUsage): persist limit and emit
-		// topped_up if raised.
-		updated, err := s.updateBudgetInStore(ctx, next, expectedVer)
+		// ACTIVE/WARNING and (unbound or newLimit > liveUsage): re-evaluate
+		// warning thresholds deterministically, persist, and emit topped_up /
+		// edge-triggered warning as appropriate.
+		var highest int32
+		if isBound {
+			highest = store.HighestCrossedWarnPercent(next.GetSpec().GetWarnAtPercent(), newLimit.Milliseconds(), liveUsage.Milliseconds())
+		}
+		applyNonExhaustedState(next, name, highest, newLimit, liveUsage, now)
+		updated, err := s.updateBudgetInStore(ctx, next, expectedVer, highest)
 		if err != nil {
 			return nil, err
 		}
 		if newLimit > oldLimit {
 			s.budgetController.EmitToppedUp(ctx, updated, oldLimit, newLimit, liveUsage)
+		}
+		if isBound && highest > prevWarned {
+			s.budgetController.EmitWarning(ctx, updated, actorUID, highest, newLimit, liveUsage)
 		}
 		if isBound {
 			setBudgetUsage(updated, liveUsage)
@@ -380,18 +454,20 @@ func (s *Server) DeleteBudget(ctx context.Context, req *v1alpha1.DeleteBudgetReq
 
 	targetUID := existing.GetStatus().GetTargetUid()
 	taskName := existing.GetSpec().GetTarget().GetTask().GetName()
-	if targetUID != "" && taskName != "" && existing.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_INACTIVE {
+	if targetUID != "" && taskName != "" &&
+		existing.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_INACTIVE &&
+		v1alpha1.EffectiveBudgetAction(existing) == v1alpha1.BudgetActionSuspend {
 		unlockTask, err := s.locker.Lock(ctx, "task", atespace, taskName)
 		if err != nil {
 			return nil, status.Errorf(codes.Aborted, "locking task %s/%s: %v", atespace, taskName, err)
 		}
 		defer unlockTask()
 
-		otherExhausted, err := s.hasOtherExhaustedBudget(ctx, atespace, taskName, targetUID, name)
+		otherBlocking, err := s.hasOtherBlockingExhaustedBudget(ctx, atespace, taskName, targetUID, name)
 		if err != nil {
 			return nil, err
 		}
-		if !otherExhausted {
+		if !otherBlocking {
 			// Release hold and clear task condition BEFORE deleting the budget row
 			// so a crash before DeleteBudget remains retryable/crash-safe.
 			if err := s.budgetController.Holder().Release(ctx, atespace, taskName, budget.HoldReasonBudget); err != nil {
@@ -409,6 +485,7 @@ func (s *Server) DeleteBudget(ctx context.Context, req *v1alpha1.DeleteBudgetReq
 		}
 		return nil, status.Errorf(codes.Internal, "deleting budget: %v", err)
 	}
+	s.budgetController.ClearRecentlyExhausted(atespace, name)
 	return &emptypb.Empty{}, nil
 }
 
@@ -539,9 +616,13 @@ func (s *Server) enforceBudgetsBeforeResume(ctx context.Context, atespace string
 		liveUsage = rec.GetEffectiveActive().AsDuration()
 	}
 
-	// Pass 1: fail closed immediately if any governing budget is already EXHAUSTED.
+	// Pass 1: fail closed immediately if any governing Suspend budget is already EXHAUSTED.
+	// WarnOnly budgets never block ResumeTask.
 	for _, b := range budgets {
 		if b.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED {
+			continue
+		}
+		if v1alpha1.EffectiveBudgetAction(b) == v1alpha1.BudgetActionWarnOnly {
 			continue
 		}
 		usage := liveUsage
@@ -554,9 +635,11 @@ func (s *Server) enforceBudgetsBeforeResume(ctx context.Context, atespace string
 			taskName, b.GetMetadata().GetName(), usage.Truncate(time.Millisecond), limit)
 	}
 
-	// Pass 2: trip and fail closed if any ACTIVE governing budget has reached its limit.
+	// Pass 2: trip any ACTIVE/WARNING governing budget that has reached its limit.
+	// Suspend budgets fail closed; WarnOnly budgets mark EXHAUSTED non-blocking and proceed.
 	for _, b := range budgets {
-		if b.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_ACTIVE {
+		st := b.GetStatus().GetState()
+		if st != v1alpha1.BudgetState_BUDGET_STATE_ACTIVE && st != v1alpha1.BudgetState_BUDGET_STATE_WARNING {
 			continue
 		}
 		limPb := b.GetSpec().GetLimits().GetActiveDuration()
@@ -570,6 +653,9 @@ func (s *Server) enforceBudgetsBeforeResume(ctx context.Context, atespace string
 		updated, err := s.budgetController.ExhaustBudgetLocked(ctx, b, taskName, actorUID, liveUsage)
 		if err != nil && !errors.Is(err, store.ErrVersionMismatch) {
 			return "", status.Errorf(codes.Internal, "enforcing exhausted budget %q: %v", b.GetMetadata().GetName(), err)
+		}
+		if v1alpha1.EffectiveBudgetAction(b) == v1alpha1.BudgetActionWarnOnly {
+			continue
 		}
 		usage := liveUsage
 		if updated != nil {
@@ -618,7 +704,56 @@ func (s *Server) resolveTaskActorUIDBestEffort(ctx context.Context, atespace, ta
 	return actor.GetMetadata().GetUid()
 }
 
-func (s *Server) hasOtherExhaustedBudget(ctx context.Context, atespace, taskName, taskUID, excludeBudgetName string) (bool, error) {
+func (s *Server) validateSupportedBudgetDimensions(b *v1alpha1.Budget) error {
+	if b.GetSpec().GetLimits().GetActiveDuration() != nil {
+		if !s.usageCollector.SupportsDimension(usage.DimensionActiveDuration) {
+			return status.Errorf(codes.FailedPrecondition,
+				"budget dimension %q is not supported by the configured usage collector",
+				usage.DimensionActiveDuration)
+		}
+	}
+	return nil
+}
+
+func applyNonExhaustedState(b *v1alpha1.Budget, budgetName string, highestWarned int32, limit, liveUsage time.Duration, now time.Time) {
+	if highestWarned > 0 {
+		b.Status.State = v1alpha1.BudgetState_BUDGET_STATE_WARNING
+		b.Status.Conditions = store.UpsertCondition(b.Status.Conditions, &v1alpha1.Condition{
+			Type:   v1alpha1.BudgetConditionWithinLimits,
+			Status: "True",
+			Reason: v1alpha1.BudgetReasonWarning,
+			Message: fmt.Sprintf("Budget %q reached %d%% warning threshold: active duration %s of %s limit",
+				budgetName, highestWarned, liveUsage.Truncate(time.Millisecond), limit),
+		}, now)
+		return
+	}
+	b.Status.State = v1alpha1.BudgetState_BUDGET_STATE_ACTIVE
+	b.Status.Conditions = store.UpsertCondition(b.Status.Conditions, &v1alpha1.Condition{
+		Type:    v1alpha1.BudgetConditionWithinLimits,
+		Status:  "True",
+		Reason:  v1alpha1.BudgetReasonWithinLimits,
+		Message: "Within configured limits",
+	}, now)
+}
+
+func exhaustedBudgetCondition(budgetName, action string, liveUsage, limit time.Duration) *v1alpha1.Condition {
+	var msg string
+	if action == v1alpha1.BudgetActionWarnOnly {
+		msg = fmt.Sprintf("Budget %q exhausted (action=WarnOnly; task not suspended): active duration %s reached limit %s",
+			budgetName, liveUsage.Truncate(time.Millisecond), limit)
+	} else {
+		msg = fmt.Sprintf("Budget %q exhausted: active duration %s reached limit %s",
+			budgetName, liveUsage.Truncate(time.Millisecond), limit)
+	}
+	return &v1alpha1.Condition{
+		Type:    v1alpha1.BudgetConditionWithinLimits,
+		Status:  "False",
+		Reason:  v1alpha1.BudgetReasonExhausted,
+		Message: msg,
+	}
+}
+
+func (s *Server) hasOtherBlockingExhaustedBudget(ctx context.Context, atespace, taskName, taskUID, excludeBudgetName string) (bool, error) {
 	governing, err := s.store.ListBudgetsForTask(ctx, atespace, taskName, taskUID)
 	if err != nil {
 		return false, status.Errorf(codes.Internal, "listing governing budgets for task %s/%s: %v", atespace, taskName, err)
@@ -627,15 +762,16 @@ func (s *Server) hasOtherExhaustedBudget(ctx context.Context, atespace, taskName
 		if b.GetMetadata().GetName() == excludeBudgetName {
 			continue
 		}
-		if b.GetStatus().GetState() == v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED {
+		if b.GetStatus().GetState() == v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED &&
+			v1alpha1.EffectiveBudgetAction(b) == v1alpha1.BudgetActionSuspend {
 			return true, nil
 		}
 	}
 	return false, nil
 }
 
-func (s *Server) updateBudgetInStore(ctx context.Context, b *v1alpha1.Budget, expectedVersion int64) (*v1alpha1.Budget, error) {
-	updated, err := s.store.UpdateBudget(ctx, b, expectedVersion)
+func (s *Server) updateBudgetInStore(ctx context.Context, b *v1alpha1.Budget, expectedVersion int64, warnedPercent int32) (*v1alpha1.Budget, error) {
+	updated, err := s.store.UpdateBudget(ctx, b, expectedVersion, warnedPercent)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return nil, status.Errorf(codes.NotFound, "budget %q not found in atespace %q", b.GetMetadata().GetName(), b.GetMetadata().GetAtespace())

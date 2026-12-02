@@ -96,6 +96,12 @@ const (
 	ReasonWithinBudget    = "WithinBudget"
 )
 
+// Budget enforcement actions accepted on BudgetSpec.action.
+const (
+	BudgetActionSuspend  = "Suspend"
+	BudgetActionWarnOnly = "WarnOnly"
+)
+
 // Budget condition types and reasons reported on BudgetStatus.
 const (
 	BudgetConditionBound        = "Bound"
@@ -104,6 +110,7 @@ const (
 	BudgetReasonBound         = "Bound"
 	BudgetReasonPendingTarget = "PendingTarget"
 	BudgetReasonWithinLimits  = "WithinLimits"
+	BudgetReasonWarning       = "Warning"
 	BudgetReasonExhausted     = "Exhausted"
 	BudgetReasonTargetDeleted = "TargetDeleted"
 )
@@ -167,6 +174,8 @@ func FormatBudgetState(budget *Budget) string {
 	switch budget.GetStatus().GetState() {
 	case BudgetState_BUDGET_STATE_ACTIVE:
 		return "Active"
+	case BudgetState_BUDGET_STATE_WARNING:
+		return "Warning"
 	case BudgetState_BUDGET_STATE_EXHAUSTED:
 		return "Exhausted"
 	case BudgetState_BUDGET_STATE_INACTIVE:
@@ -174,6 +183,15 @@ func FormatBudgetState(budget *Budget) string {
 	default:
 		return ReasonUnknown
 	}
+}
+
+// EffectiveBudgetAction returns the enforcement action for budget, defaulting
+// to BudgetActionSuspend when spec.action is omitted.
+func EffectiveBudgetAction(budget *Budget) string {
+	if budget.GetSpec().GetAction() == BudgetActionWarnOnly {
+		return BudgetActionWarnOnly
+	}
+	return BudgetActionSuspend
 }
 
 // YAML encoding.

@@ -28,8 +28,9 @@ import (
 )
 
 type budgetEntry struct {
-	budget     *v1alpha1.Budget
-	claimUntil *time.Time
+	budget        *v1alpha1.Budget
+	warnedPercent int32
+	claimUntil    *time.Time
 }
 
 func defaultAtespace(atespace string) string {
@@ -53,8 +54,18 @@ func cloneWindow(w *store.ActiveWindow) *store.ActiveWindow {
 	}
 	cp := *w
 	cp.ActiveSince = cloneTimePtr(w.ActiveSince)
-	cp.ProjectedExhaustionAt = cloneTimePtr(w.ProjectedExhaustionAt)
+	cp.NextTriggerAt = cloneTimePtr(w.NextTriggerAt)
 	return &cp
+}
+
+func clampWarnedPercent(p int32) int32 {
+	if p < 0 {
+		return 0
+	}
+	if p > 100 {
+		return 100
+	}
+	return p
 }
 
 func budgetTargetInfo(b *v1alpha1.Budget) (kind, value, specUID string, err error) {
@@ -155,7 +166,7 @@ func (s *MemoryStore) SaveTaskAndPinBudgets(_ context.Context, task *v1alpha1.Ta
 
 	if len(pinned) > 0 {
 		sortBudgetsAsc(pinned)
-		s.recomputeProjectedExhaustionLocked(atespace, taskUID)
+		s.recomputeNextTriggerLocked(atespace, taskUID)
 	}
 	return pinned, nil
 }
@@ -306,9 +317,9 @@ func (s *MemoryStore) CreateBudgetAndPin(_ context.Context, budget *v1alpha1.Bud
 		Version: 1,
 	}
 
-	s.budgets[key] = &budgetEntry{budget: clone(cp)}
+	s.budgets[key] = &budgetEntry{budget: clone(cp), warnedPercent: 0}
 	if targetKind == "task" && targetUID != "" {
-		s.recomputeProjectedExhaustionLocked(atespace, targetUID)
+		s.recomputeNextTriggerLocked(atespace, targetUID)
 	}
 	return clone(cp), boundTask, nil
 }
@@ -323,6 +334,18 @@ func (s *MemoryStore) GetBudget(_ context.Context, atespace, name string) (*v1al
 		return nil, store.ErrNotFound
 	}
 	return clone(entry.budget), nil
+}
+
+// GetBudgetWarnedPercent returns the persisted warning threshold watermark (0..100).
+func (s *MemoryStore) GetBudgetWarnedPercent(_ context.Context, atespace, name string) (int32, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	entry, ok := s.budgets[taskKey(atespace, name)]
+	if !ok {
+		return 0, store.ErrNotFound
+	}
+	return entry.warnedPercent, nil
 }
 
 // ListBudgets lists budgets in atespace (or all when atespace is "" or "*").
@@ -375,8 +398,9 @@ func (s *MemoryStore) ListBudgetsForTask(_ context.Context, atespace, taskName, 
 }
 
 // UpdateBudget updates a budget with optional CAS (expectedVersion > 0),
-// bumps status.version, clears claim_until, and recomputes projected_exhaustion_at.
-func (s *MemoryStore) UpdateBudget(_ context.Context, budget *v1alpha1.Budget, expectedVersion int64) (*v1alpha1.Budget, error) {
+// persists warnedPercent, bumps status.version, clears claim_until, and
+// recomputes next_trigger_at.
+func (s *MemoryStore) UpdateBudget(_ context.Context, budget *v1alpha1.Budget, expectedVersion int64, warnedPercent int32) (*v1alpha1.Budget, error) {
 	if budget == nil || budget.Metadata == nil || budget.Metadata.Name == "" {
 		return nil, errors.New("budget name is required")
 	}
@@ -433,22 +457,84 @@ func (s *MemoryStore) UpdateBudget(_ context.Context, budget *v1alpha1.Budget, e
 	updated.Status.Version = curVersion + 1
 
 	entry.budget = clone(updated)
+	entry.warnedPercent = clampWarnedPercent(warnedPercent)
 	entry.claimUntil = nil
 
 	if targetKind == "task" && updated.Status.TargetUid != "" {
-		s.recomputeProjectedExhaustionLocked(atespace, updated.Status.TargetUid)
+		s.recomputeNextTriggerLocked(atespace, updated.Status.TargetUid)
 	}
 	return clone(updated), nil
 }
 
-// MarkBudgetExhaustedCAS atomically verifies version, closes the active window,
-// marks the budget EXHAUSTED with snapshotted usage & budgetCond, bumps version,
-// and upserts taskCond on the task.
+// MarkBudgetWarnedCAS atomically verifies version, state IN (ACTIVE, WARNING),
+// and warnedPercent > current warned_percent, updates the budget to WARNING
+// with snapshotted usage & budgetCond, advances next_trigger_at without closing
+// any active window, and bumps version.
+func (s *MemoryStore) MarkBudgetWarnedCAS(
+	_ context.Context,
+	atespace, budgetName string,
+	expectedVersion int64,
+	warnedPercent int32,
+	usage time.Duration,
+	budgetCond *v1alpha1.Condition,
+) (*v1alpha1.Budget, error) {
+	atespace = defaultAtespace(atespace)
+	key := taskKey(atespace, budgetName)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entry, ok := s.budgets[key]
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	cur := entry.budget
+	curVersion := cur.GetStatus().GetVersion()
+	if expectedVersion > 0 && curVersion != expectedVersion {
+		return nil, store.ErrVersionMismatch
+	}
+	curState := cur.GetStatus().GetState()
+	if curState != v1alpha1.BudgetState_BUDGET_STATE_ACTIVE && curState != v1alpha1.BudgetState_BUDGET_STATE_WARNING {
+		return nil, store.ErrVersionMismatch
+	}
+	wp := clampWarnedPercent(warnedPercent)
+	if wp <= entry.warnedPercent {
+		return nil, store.ErrVersionMismatch
+	}
+
+	now := s.now().UTC()
+	if cur.Status == nil {
+		cur.Status = &v1alpha1.BudgetStatus{}
+	}
+	cur.Status.State = v1alpha1.BudgetState_BUDGET_STATE_WARNING
+	cur.Status.Usage = &v1alpha1.BudgetUsage{
+		ActiveDuration: durationpb.New(usage),
+	}
+	if budgetCond != nil {
+		cur.Status.Conditions = store.UpsertCondition(cur.Status.Conditions, budgetCond, now)
+	}
+	cur.Status.Version = curVersion + 1
+	cur.Metadata.UpdateTime = timestamppb.New(now)
+	entry.warnedPercent = wp
+	entry.claimUntil = nil
+
+	if targetUID := cur.GetStatus().GetTargetUid(); targetUID != "" && cur.GetSpec().GetTarget().GetTask() != nil {
+		s.recomputeNextTriggerLocked(atespace, targetUID)
+	}
+	return clone(cur), nil
+}
+
+// MarkBudgetExhaustedCAS atomically verifies version (allowing ACTIVE, WARNING,
+// or EXHAUSTED, rejecting INACTIVE), closes the active window iff closeWindow
+// is true (otherwise snapshots live usage and recomputes next_trigger_at while
+// leaving the window open), marks the budget EXHAUSTED with warned_percent=100,
+// bumps version, and upserts taskCond when non-nil.
 func (s *MemoryStore) MarkBudgetExhaustedCAS(
 	_ context.Context,
 	atespace, budgetName string,
 	expectedVersion int64,
 	taskName, actorUID string,
+	closeWindow bool,
 	taskCond, budgetCond *v1alpha1.Condition,
 ) (*v1alpha1.Budget, error) {
 	atespace = defaultAtespace(atespace)
@@ -471,20 +557,37 @@ func (s *MemoryStore) MarkBudgetExhaustedCAS(
 	}
 
 	now := s.now().UTC()
-	var accumMs int64
+	var usageMs int64
 	var foundWindow bool
-	if actorUID != "" {
-		if w, ok := s.windows[taskKey(atespace, actorUID)]; ok {
-			s.closeWindowInPlaceLocked(w, now)
-			accumMs = w.AccumulatedActiveMs
-			foundWindow = true
-		}
-	} else if targetUID := cur.GetStatus().GetTargetUid(); targetUID != "" {
-		for _, w := range s.windows {
-			if w.Atespace == atespace && w.TaskUID == targetUID {
+	targetUID := cur.GetStatus().GetTargetUid()
+	if closeWindow {
+		if actorUID != "" {
+			if w, ok := s.windows[taskKey(atespace, actorUID)]; ok {
 				s.closeWindowInPlaceLocked(w, now)
-				accumMs += w.AccumulatedActiveMs
+				usageMs = w.AccumulatedActiveMs
 				foundWindow = true
+			}
+		} else if targetUID != "" {
+			for _, w := range s.windows {
+				if w.Atespace == atespace && w.TaskUID == targetUID {
+					s.closeWindowInPlaceLocked(w, now)
+					usageMs += w.AccumulatedActiveMs
+					foundWindow = true
+				}
+			}
+		}
+	} else {
+		if actorUID != "" {
+			if w, ok := s.windows[taskKey(atespace, actorUID)]; ok {
+				usageMs = effectiveWindowMs(w, now)
+				foundWindow = true
+			}
+		} else if targetUID != "" {
+			for _, w := range s.windows {
+				if w.Atespace == atespace && w.TaskUID == targetUID {
+					usageMs += effectiveWindowMs(w, now)
+					foundWindow = true
+				}
 			}
 		}
 	}
@@ -495,7 +598,7 @@ func (s *MemoryStore) MarkBudgetExhaustedCAS(
 	cur.Status.State = v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED
 	if foundWindow || cur.Status.Usage == nil {
 		cur.Status.Usage = &v1alpha1.BudgetUsage{
-			ActiveDuration: durationpb.New(time.Duration(accumMs) * time.Millisecond),
+			ActiveDuration: durationpb.New(time.Duration(usageMs) * time.Millisecond),
 		}
 	}
 	if budgetCond != nil {
@@ -503,6 +606,7 @@ func (s *MemoryStore) MarkBudgetExhaustedCAS(
 	}
 	cur.Status.Version = curVersion + 1
 	cur.Metadata.UpdateTime = timestamppb.New(now)
+	entry.warnedPercent = 100
 	entry.claimUntil = nil
 
 	if taskCond != nil && taskName != "" {
@@ -512,6 +616,10 @@ func (s *MemoryStore) MarkBudgetExhaustedCAS(
 			}
 			t.Status.Conditions = store.UpsertCondition(t.Status.Conditions, taskCond, now)
 		}
+	}
+
+	if !closeWindow && targetUID != "" && cur.GetSpec().GetTarget().GetTask() != nil {
+		s.recomputeNextTriggerLocked(atespace, targetUID)
 	}
 
 	return clone(cur), nil
@@ -606,7 +714,7 @@ func (s *MemoryStore) DeleteBudget(_ context.Context, atespace, name string) err
 	delete(s.budgets, key)
 
 	if isTask && targetUID != "" {
-		s.recomputeProjectedExhaustionLocked(atespace, targetUID)
+		s.recomputeNextTriggerLocked(atespace, targetUID)
 	}
 	return nil
 }
@@ -677,7 +785,7 @@ func (s *MemoryStore) OpenActiveWindow(_ context.Context, atespace, actorUID, ta
 	}
 	w.UpdatedAt = now
 	if w.TaskUID != "" {
-		s.recomputeProjectedExhaustionLocked(atespace, w.TaskUID)
+		s.recomputeNextTriggerLocked(atespace, w.TaskUID)
 	}
 	return cloneWindow(w), nil
 }
@@ -828,8 +936,9 @@ func (s *MemoryStore) ListOpenActiveWindows(_ context.Context) ([]store.ActiveWi
 	return out, nil
 }
 
-// ClaimDueBudgets selects up to limit due ACTIVE bound budgets whose claim lease
-// is unset or expired, stamps claim_until = now + leaseTTL, and returns them.
+// ClaimDueBudgets selects up to limit due ACTIVE/WARNING bound budgets whose
+// claim lease is unset or expired, stamps claim_until = now + leaseTTL, and
+// returns them.
 func (s *MemoryStore) ClaimDueBudgets(_ context.Context, limit int, leaseTTL time.Duration) ([]store.DueBudget, error) {
 	if limit <= 0 {
 		limit = 64
@@ -860,7 +969,8 @@ func (s *MemoryStore) ClaimDueBudgets(_ context.Context, limit int, leaseTTL tim
 			break
 		}
 		b := e.budget
-		if b.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_ACTIVE {
+		st := b.GetStatus().GetState()
+		if st != v1alpha1.BudgetState_BUDGET_STATE_ACTIVE && st != v1alpha1.BudgetState_BUDGET_STATE_WARNING {
 			continue
 		}
 		tt := b.GetSpec().GetTarget().GetTask()
@@ -872,6 +982,11 @@ func (s *MemoryStore) ClaimDueBudgets(_ context.Context, limit int, leaseTTL tim
 		if !hasLimit {
 			continue
 		}
+		nextThreshPtr := store.ComputeNextThresholdMs(b, e.warnedPercent)
+		if nextThreshPtr == nil {
+			continue
+		}
+		nextThreshMs := *nextThreshPtr
 		if e.claimUntil != nil && e.claimUntil.After(now) {
 			continue
 		}
@@ -886,8 +1001,12 @@ func (s *MemoryStore) ClaimDueBudgets(_ context.Context, limit int, leaseTTL tim
 			}
 		}
 
-		dueOpen := win != nil && win.ActiveSince != nil && win.ProjectedExhaustionAt != nil && !win.ProjectedExhaustionAt.After(now)
-		dueClosedOrZero := limitMs <= 0 || (win != nil && win.AccumulatedActiveMs >= limitMs)
+		dueOpen := win != nil &&
+			win.ActiveSince != nil &&
+			win.NextTriggerAt != nil &&
+			!win.NextTriggerAt.After(now) &&
+			effectiveWindowMs(win, now) >= nextThreshMs
+		dueClosedOrZero := limitMs <= 0 || (win != nil && win.AccumulatedActiveMs >= nextThreshMs)
 		if !dueOpen && !dueClosedOrZero {
 			continue
 		}
@@ -904,13 +1023,16 @@ func (s *MemoryStore) ClaimDueBudgets(_ context.Context, limit int, leaseTTL tim
 			actorUID = win.ActorUID
 		}
 		claimed = append(claimed, store.DueBudget{
-			Atespace:      atespace,
-			BudgetName:    b.GetMetadata().GetName(),
-			BudgetVersion: b.GetStatus().GetVersion(),
-			TaskName:      taskName,
-			TaskUID:       targetUID,
-			ActorUID:      actorUID,
-			LimitActiveMs: limitMs,
+			Atespace:        atespace,
+			BudgetName:      b.GetMetadata().GetName(),
+			BudgetVersion:   b.GetStatus().GetVersion(),
+			BudgetState:     st,
+			WarnedPercent:   e.warnedPercent,
+			TaskName:        taskName,
+			TaskUID:         targetUID,
+			ActorUID:        actorUID,
+			LimitActiveMs:   limitMs,
+			NextThresholdMs: nextThreshMs,
 		})
 	}
 	return claimed, nil
@@ -927,6 +1049,17 @@ func (s *MemoryStore) ReleaseDueBudgetClaim(_ context.Context, atespace, budgetN
 	return nil
 }
 
+func effectiveWindowMs(w *store.ActiveWindow, now time.Time) int64 {
+	if w == nil {
+		return 0
+	}
+	eff := w.AccumulatedActiveMs
+	if w.ActiveSince != nil {
+		eff += max(int64(0), now.Sub(*w.ActiveSince).Milliseconds())
+	}
+	return eff
+}
+
 func (s *MemoryStore) closeWindowInPlaceLocked(w *store.ActiveWindow, now time.Time) {
 	if w.ActiveSince == nil {
 		return
@@ -934,30 +1067,31 @@ func (s *MemoryStore) closeWindowInPlaceLocked(w *store.ActiveWindow, now time.T
 	deltaMs := max(int64(0), now.Sub(*w.ActiveSince).Milliseconds())
 	w.AccumulatedActiveMs += deltaMs
 	w.ActiveSince = nil
-	w.ProjectedExhaustionAt = nil
+	w.NextTriggerAt = nil
 	w.UpdatedAt = now
 }
 
-func (s *MemoryStore) recomputeProjectedExhaustionLocked(atespace, taskUID string) {
-	var minLimit *int64
+func (s *MemoryStore) recomputeNextTriggerLocked(atespace, taskUID string) {
+	var minThresh *int64
 	for _, entry := range s.budgets {
 		b := entry.budget
 		if b.GetMetadata().GetAtespace() != atespace {
 			continue
 		}
-		if b.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_ACTIVE {
+		st := b.GetStatus().GetState()
+		if st != v1alpha1.BudgetState_BUDGET_STATE_ACTIVE && st != v1alpha1.BudgetState_BUDGET_STATE_WARNING {
 			continue
 		}
 		if b.GetSpec().GetTarget().GetTask() == nil || b.GetStatus().GetTargetUid() != taskUID {
 			continue
 		}
-		lim, ok := budgetLimitMs(b)
-		if !ok {
+		next := store.ComputeNextThresholdMs(b, entry.warnedPercent)
+		if next == nil {
 			continue
 		}
-		if minLimit == nil || lim < *minLimit {
-			v := lim
-			minLimit = &v
+		if minThresh == nil || *next < *minThresh {
+			v := *next
+			minThresh = &v
 		}
 	}
 
@@ -965,13 +1099,13 @@ func (s *MemoryStore) recomputeProjectedExhaustionLocked(atespace, taskUID strin
 		if w.Atespace != atespace || w.TaskUID != taskUID || w.ActiveSince == nil {
 			continue
 		}
-		if minLimit == nil {
-			w.ProjectedExhaustionAt = nil
+		if minThresh == nil {
+			w.NextTriggerAt = nil
 			continue
 		}
-		remMs := max(int64(0), *minLimit-w.AccumulatedActiveMs)
+		remMs := max(int64(0), *minThresh-w.AccumulatedActiveMs)
 		proj := w.ActiveSince.Add(time.Duration(remMs) * time.Millisecond)
-		w.ProjectedExhaustionAt = &proj
+		w.NextTriggerAt = &proj
 	}
 }
 

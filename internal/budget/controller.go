@@ -317,7 +317,9 @@ func (c *Controller) processDueBudget(ctx context.Context, due store.DueBudget) 
 		}
 		return
 	}
-	if b.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_ACTIVE || b.GetStatus().GetVersion() != due.BudgetVersion {
+	st := b.GetStatus().GetState()
+	if (st != v1alpha1.BudgetState_BUDGET_STATE_ACTIVE && st != v1alpha1.BudgetState_BUDGET_STATE_WARNING) ||
+		b.GetStatus().GetVersion() != due.BudgetVersion {
 		return
 	}
 	limPb := b.GetSpec().GetLimits().GetActiveDuration()
@@ -348,30 +350,119 @@ func (c *Controller) processDueBudget(ctx context.Context, due store.DueBudget) 
 		liveUsage = rec.GetEffectiveActive().AsDuration()
 	}
 
-	if liveUsage < limit {
-		_ = c.store.ReleaseDueBudgetClaim(ctx, due.Atespace, due.BudgetName)
+	if limit == 0 || liveUsage >= limit {
+		if _, err := c.ExhaustBudgetLocked(ctx, b, due.TaskName, actorUID, liveUsage); err != nil {
+			if errors.Is(err, store.ErrVersionMismatch) {
+				return
+			}
+			slog.Warn("enforcing budget exhaustion failed",
+				"atespace", due.Atespace,
+				"budget", due.BudgetName,
+				"task", due.TaskName,
+				"error", err,
+			)
+		}
 		return
 	}
 
-	if _, err := c.ExhaustBudgetLocked(ctx, b, due.TaskName, actorUID, liveUsage); err != nil {
-		if errors.Is(err, store.ErrVersionMismatch) {
-			return
+	highest := store.HighestCrossedWarnPercent(b.GetSpec().GetWarnAtPercent(), limit.Milliseconds(), liveUsage.Milliseconds())
+	if highest > due.WarnedPercent {
+		if _, err := c.WarnBudgetLocked(ctx, b, actorUID, limit, liveUsage, highest); err != nil {
+			if errors.Is(err, store.ErrVersionMismatch) {
+				return
+			}
+			slog.Warn("recording budget warning failed",
+				"atespace", due.Atespace,
+				"budget", due.BudgetName,
+				"task", due.TaskName,
+				"threshold_percent", highest,
+				"error", err,
+			)
 		}
-		slog.Warn("enforcing budget exhaustion failed",
-			"atespace", due.Atespace,
-			"budget", due.BudgetName,
-			"task", due.TaskName,
-			"error", err,
-		)
+		return
 	}
+
+	_ = c.store.ReleaseDueBudgetClaim(ctx, due.Atespace, due.BudgetName)
 }
 
-// ExhaustBudgetLocked enforces exhaustion on an ACTIVE budget when the caller
-// ALREADY holds Lock("budget") -> Lock("task"). It places the ActorHolder hold,
-// idempotently suspends the Substrate actor, atomically transitions the budget
-// to EXHAUSTED + closes the active window + upserts WithinBudget=False on the
-// task via MarkBudgetExhaustedCAS, caches the exhausted target for drift
-// protection, and emits ax.budget.exhausted telemetry.
+// WarnBudgetLocked transitions an ACTIVE/WARNING budget to WARNING via
+// MarkBudgetWarnedCAS when the caller ALREADY holds Lock("budget") -> Lock("task"),
+// without closing the actor's active window, and emits the edge-triggered
+// ax.budget.warning event.
+func (c *Controller) WarnBudgetLocked(
+	ctx context.Context,
+	budget *v1alpha1.Budget,
+	actorUID string,
+	limit, liveUsage time.Duration,
+	warnedPercent int32,
+) (*v1alpha1.Budget, error) {
+	if budget == nil || budget.Metadata == nil {
+		return nil, errors.New("budget metadata is required")
+	}
+	atespace := budget.Metadata.Atespace
+	if atespace == "" {
+		atespace = v1alpha1.DefaultAtespace
+	}
+	budgetName := budget.Metadata.Name
+
+	msg := fmt.Sprintf("Budget %q reached %d%% warning threshold: active duration %s of %s limit",
+		budgetName, warnedPercent, liveUsage.Truncate(time.Millisecond), limit)
+	budgetCond := &v1alpha1.Condition{
+		Type:    v1alpha1.BudgetConditionWithinLimits,
+		Status:  "True",
+		Reason:  v1alpha1.BudgetReasonWarning,
+		Message: msg,
+	}
+
+	updated, err := c.store.MarkBudgetWarnedCAS(
+		ctx,
+		atespace,
+		budgetName,
+		budget.GetStatus().GetVersion(),
+		warnedPercent,
+		liveUsage,
+		budgetCond,
+	)
+	if err != nil {
+		if !errors.Is(err, store.ErrVersionMismatch) {
+			c.metrics.recordError(ctx, "warn_cas")
+		}
+		return nil, err
+	}
+
+	c.metrics.recordWarning(ctx, DimensionActiveDuration)
+	emitBudgetWarning(ctx, updated, actorUID, warnedPercent, limit, liveUsage)
+	return updated, nil
+}
+
+// EmitWarning records the warning metric and emits the structured
+// ax.budget.warning OTLP event (used when UpdateBudget transitions into a
+// higher warning threshold inline).
+func (c *Controller) EmitWarning(ctx context.Context, budget *v1alpha1.Budget, actorUID string, thresholdPercent int32, limit, usage time.Duration) {
+	if budget == nil || budget.Metadata == nil {
+		return
+	}
+	c.metrics.recordWarning(ctx, DimensionActiveDuration)
+	emitBudgetWarning(ctx, budget, actorUID, thresholdPercent, limit, usage)
+}
+
+// ClearRecentlyExhausted removes the budget from the in-memory drift watch set
+// (used when a budget is deleted or downgraded from Suspend to WarnOnly).
+func (c *Controller) ClearRecentlyExhausted(atespace, budgetName string) {
+	if atespace == "" {
+		atespace = v1alpha1.DefaultAtespace
+	}
+	c.deleteRecentlyExhausted(atespace, budgetName)
+}
+
+// ExhaustBudgetLocked enforces exhaustion on an ACTIVE, WARNING, or
+// escalating-EXHAUSTED budget when the caller ALREADY holds
+// Lock("budget") -> Lock("task"). For Suspend (default), it places the
+// ActorHolder hold, idempotently suspends the Substrate actor, atomically
+// closes the active window, marks EXHAUSTED, and sets WithinBudget=False on the
+// task. For WarnOnly, it marks EXHAUSTED and emits ax.budget.exhausted without
+// holding/suspending the actor, closing actor_active_windows, or setting
+// WithinBudget=False.
 func (c *Controller) ExhaustBudgetLocked(
 	ctx context.Context,
 	budget *v1alpha1.Budget,
@@ -387,30 +478,41 @@ func (c *Controller) ExhaustBudgetLocked(
 	}
 	budgetName := budget.Metadata.Name
 	limit := budget.GetSpec().GetLimits().GetActiveDuration().AsDuration()
+	action := v1alpha1.EffectiveBudgetAction(budget)
+	warnOnly := action == v1alpha1.BudgetActionWarnOnly
 
-	if err := c.holder.Hold(ctx, atespace, taskName, HoldReasonBudget); err != nil {
-		c.metrics.recordError(ctx, "hold")
-		return nil, fmt.Errorf("holding actor %s/%s: %w", atespace, taskName, err)
+	if !warnOnly {
+		if err := c.holder.Hold(ctx, atespace, taskName, HoldReasonBudget); err != nil {
+			c.metrics.recordError(ctx, "hold")
+			return nil, fmt.Errorf("holding actor %s/%s: %w", atespace, taskName, err)
+		}
+
+		if err := c.suspendActorIdempotent(ctx, atespace, taskName); err != nil {
+			c.metrics.recordError(ctx, "suspend")
+			return nil, err
+		}
 	}
 
-	if err := c.suspendActorIdempotent(ctx, atespace, taskName); err != nil {
-		c.metrics.recordError(ctx, "suspend")
-		return nil, err
-	}
-
-	msg := fmt.Sprintf("Budget %q exhausted: active duration %s reached limit %s",
-		budgetName, liveUsage.Truncate(time.Millisecond), limit)
-	taskCond := &v1alpha1.Condition{
-		Type:    v1alpha1.ConditionWithinBudget,
-		Status:  "False",
-		Reason:  v1alpha1.ReasonBudgetExhausted,
-		Message: msg,
+	var taskCond *v1alpha1.Condition
+	var budgetMsg string
+	if warnOnly {
+		budgetMsg = fmt.Sprintf("Budget %q exhausted (action=WarnOnly; task not suspended): active duration %s reached limit %s",
+			budgetName, liveUsage.Truncate(time.Millisecond), limit)
+	} else {
+		budgetMsg = fmt.Sprintf("Budget %q exhausted: active duration %s reached limit %s",
+			budgetName, liveUsage.Truncate(time.Millisecond), limit)
+		taskCond = &v1alpha1.Condition{
+			Type:    v1alpha1.ConditionWithinBudget,
+			Status:  "False",
+			Reason:  v1alpha1.ReasonBudgetExhausted,
+			Message: budgetMsg,
+		}
 	}
 	budgetCond := &v1alpha1.Condition{
 		Type:    v1alpha1.BudgetConditionWithinLimits,
 		Status:  "False",
 		Reason:  v1alpha1.BudgetReasonExhausted,
-		Message: msg,
+		Message: budgetMsg,
 	}
 
 	updated, err := c.store.MarkBudgetExhaustedCAS(
@@ -420,6 +522,7 @@ func (c *Controller) ExhaustBudgetLocked(
 		budget.GetStatus().GetVersion(),
 		taskName,
 		actorUID,
+		!warnOnly,
 		taskCond,
 		budgetCond,
 	)
@@ -430,16 +533,20 @@ func (c *Controller) ExhaustBudgetLocked(
 		return nil, err
 	}
 
-	c.recordRecentlyExhausted(exhaustedEntry{
-		atespace:    atespace,
-		budgetName:  budgetName,
-		taskName:    taskName,
-		taskUID:     updated.GetStatus().GetTargetUid(),
-		actorUID:    actorUID,
-		exhaustedAt: c.now(),
-	})
+	if !warnOnly {
+		c.recordRecentlyExhausted(exhaustedEntry{
+			atespace:    atespace,
+			budgetName:  budgetName,
+			taskName:    taskName,
+			taskUID:     updated.GetStatus().GetTargetUid(),
+			actorUID:    actorUID,
+			exhaustedAt: c.now(),
+		})
+	} else {
+		c.deleteRecentlyExhausted(atespace, budgetName)
+	}
 
-	c.metrics.recordExhaustion(ctx, DimensionActiveDuration)
+	c.metrics.recordExhaustion(ctx, DimensionActiveDuration, action)
 	snapUsage := liveUsage
 	if u := updated.GetStatus().GetUsage().GetActiveDuration(); u != nil && u.AsDuration() > snapUsage {
 		snapUsage = u.AsDuration()
@@ -672,6 +779,7 @@ func (c *Controller) reconcileOneExhaustedEntry(ctx context.Context, e exhausted
 		return
 	}
 	if b.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED ||
+		v1alpha1.EffectiveBudgetAction(b) != v1alpha1.BudgetActionSuspend ||
 		(e.taskUID != "" && b.GetStatus().GetTargetUid() != e.taskUID) {
 		c.deleteRecentlyExhausted(e.atespace, e.budgetName)
 		return

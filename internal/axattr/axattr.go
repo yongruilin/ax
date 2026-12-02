@@ -64,6 +64,9 @@ const (
 	// BudgetDimension is the low-cardinality budget limit dimension (for
 	// example "active_duration").
 	BudgetDimension = attribute.Key("ax.budget.dimension")
+	// BudgetAction is the low-cardinality budget enforcement action ("Suspend"
+	// or "WarnOnly").
+	BudgetAction = attribute.Key("ax.budget.action")
 	// BudgetTargetKind is the low-cardinality target kind ("task" or "session").
 	BudgetTargetKind = attribute.Key("ax.budget.target.kind")
 	// BudgetTargetName is the budget target's name or session ID. Keep off metrics.
