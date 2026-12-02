@@ -1,0 +1,157 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package ax.v1alpha1;
+
+import "google/protobuf/duration.proto";
+import "pkg/apis/v1alpha1/common.proto";
+
+option go_package = "github.com/google/ax/pkg/apis/v1alpha1";
+
+// Budget enforces consumption limits on a target resource (such as a Task).
+message Budget {
+  string api_version = 1;
+  string kind = 2;
+  // +k8s:required
+  ObjectMeta metadata = 3;
+  // +k8s:required
+  BudgetSpec spec = 4;
+  // Set by the server; ignored on input.
+  BudgetStatus status = 5;
+}
+
+message BudgetSpec {
+  // Target governed by this budget. Immutable after creation.
+  //
+  // +k8s:required
+  BudgetTarget target = 1;
+
+  // Consumption limits enforced on the target. At least one limit must be set.
+  //
+  // +k8s:required
+  // +k8s:customValidation # at least one limit field must be set
+  BudgetLimits limits = 2;
+}
+
+// BudgetTarget identifies the resource governed by a Budget. Exactly one
+// member must be set.
+message BudgetTarget {
+  // +k8s:optional
+  // +k8s:unionMember
+  TaskTarget task = 1;
+
+  // +k8s:optional
+  // +k8s:unionMember
+  SessionTarget session = 2;
+}
+
+// TaskTarget selects a Task in the Budget's atespace.
+message TaskTarget {
+  // +k8s:required
+  // +k8s:format=k8s-short-name
+  string name = 1;
+
+  // Optional task UID. When omitted, the server pins status.target_uid to the
+  // live Task's metadata.uid on bind.
+  //
+  // +k8s:optional
+  string uid = 2;
+}
+
+// SessionTarget selects a logical session in the Budget's atespace.
+// Validated in the schema; rejected with Unimplemented by CreateBudget in v0.5 P0.
+message SessionTarget {
+  // +k8s:required
+  string id = 1;
+}
+
+message BudgetLimits {
+  // Maximum cumulative active (non-suspended) execution duration.
+  // 0s is valid and represents a revoked/zero budget.
+  //
+  // +k8s:optional
+  // +k8s:customValidation # valid duration in [0s, 8760h]
+  optional google.protobuf.Duration active_duration = 1;
+}
+
+// BudgetState describes the lifecycle state of a Budget.
+enum BudgetState {
+  BUDGET_STATE_UNSPECIFIED = 0;
+  BUDGET_STATE_ACTIVE = 1;
+  BUDGET_STATE_EXHAUSTED = 2;
+  BUDGET_STATE_INACTIVE = 3;
+}
+
+message BudgetUsage {
+  optional google.protobuf.Duration active_duration = 1;
+}
+
+message BudgetStatus {
+  BudgetState state = 1;
+  // Server-pinned UID of the bound target resource (metadata.uid for Task).
+  string target_uid = 2;
+  BudgetUsage usage = 3;
+  repeated Condition conditions = 4;
+  // Monotonic server revision bumped on every mutation.
+  int64 version = 5;
+}
+
+// --- RPC Request & Response Messages ---
+
+message GetBudgetRequest {
+  string atespace = 1;
+  string name = 2;
+}
+
+message ListBudgetsRequest {
+  string atespace = 1;
+  // Maximum number of budgets to return; the server may return fewer. If unset,
+  // at most 50 are returned. Values above 1000 are coerced to 1000.
+  //
+  // +k8s:optional
+  // +k8s:minimum=1
+  int32 page_size = 2;
+  // Page token from a previous ListBudgets response. Leave empty for the first
+  // page.
+  string page_token = 3;
+}
+
+message ListBudgetsResponse {
+  repeated Budget budgets = 1;
+  // Token for the next page. Empty if this is the last page.
+  string next_page_token = 2;
+}
+
+message CreateBudgetRequest {
+  // +k8s:required
+  Budget budget = 1;
+}
+
+message UpdateBudgetRequest {
+  // +k8s:required
+  Budget budget = 1;
+  // Optional optimistic concurrency version: 0 performs an unconditional update
+  // (for ax apply), while >0 requires status.version to match.
+  //
+  // +k8s:optional
+  // +k8s:minimum=0
+  int64 expected_version = 2;
+}
+
+message DeleteBudgetRequest {
+  string atespace = 1;
+  string name = 2;
+}

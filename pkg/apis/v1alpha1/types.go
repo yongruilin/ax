@@ -24,6 +24,7 @@ import (
 
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"gopkg.in/yaml.v3"
 )
 
@@ -33,6 +34,7 @@ const (
 	KindWorkspace = "Workspace"
 	KindModel     = "Model"
 	KindGateway   = "Gateway"
+	KindBudget    = "Budget"
 
 	DefaultAtespace        = "default"
 	DefaultSystemNamespace = "ax-system"
@@ -46,6 +48,10 @@ const (
 	// ConditionWorkspaceReady reports whether the workspace inside the actor has
 	// finished setting up.
 	ConditionWorkspaceReady = "WorkspaceReady"
+	// ConditionWithinBudget reports whether the task is within all governing
+	// budgets. Status is "False" with ReasonBudgetExhausted when a governing
+	// budget has been exhausted.
+	ConditionWithinBudget = "WithinBudget"
 )
 
 // TODO(jbd): ReasonAtespaceCreationFailed, ReasonActorNotFound,
@@ -84,6 +90,22 @@ const (
 	ReasonSetupComplete = "SetupComplete"
 	// ReasonInitializing: WorkspaceReady is False; setup is still running.
 	ReasonInitializing = "Initializing"
+
+	// Reasons reported on a Task's WithinBudget condition.
+	ReasonBudgetExhausted = "BudgetExhausted"
+	ReasonWithinBudget    = "WithinBudget"
+)
+
+// Budget condition types and reasons reported on BudgetStatus.
+const (
+	BudgetConditionBound        = "Bound"
+	BudgetConditionWithinLimits = "WithinLimits"
+
+	BudgetReasonBound         = "Bound"
+	BudgetReasonPendingTarget = "PendingTarget"
+	BudgetReasonWithinLimits  = "WithinLimits"
+	BudgetReasonExhausted     = "Exhausted"
+	BudgetReasonTargetDeleted = "TargetDeleted"
 )
 
 // Workspace lifecycle phases, condition types, and condition reasons reported
@@ -140,6 +162,20 @@ func FormatTaskState(task *Task) string {
 	}
 }
 
+// FormatBudgetState returns a human-readable state label for CLI display.
+func FormatBudgetState(budget *Budget) string {
+	switch budget.GetStatus().GetState() {
+	case BudgetState_BUDGET_STATE_ACTIVE:
+		return "Active"
+	case BudgetState_BUDGET_STATE_EXHAUSTED:
+		return "Exhausted"
+	case BudgetState_BUDGET_STATE_INACTIVE:
+		return "Inactive"
+	default:
+		return ReasonUnknown
+	}
+}
+
 // YAML encoding.
 //
 // The API kinds are protobuf messages, so protojson is the single source of
@@ -188,6 +224,8 @@ func UnmarshalYAMLLenient(value *yaml.Node, m proto.Message) error {
 		normalize = normalizeWorkspace
 	case *Model:
 		normalize = normalizeModel
+	case *Budget:
+		normalize = normalizeBudget
 	}
 	return unmarshalYAMLWith(value, m, normalize, protoUnmarshalLenient)
 }
@@ -310,6 +348,46 @@ func normalizeModel(doc map[string]any) {
 	}
 }
 
+// normalizeBudget rewrites Go-style duration strings (such as "45m", "2h",
+// "1h30m", "0") in spec.limits.activeDuration and status.usage.activeDuration
+// into protobuf JSON duration strings (seconds + "s") before strict protojson
+// decoding. Unparseable strings are left untouched so protojson returns a
+// field-specific error; negative durations pass through to apivalidation.
+func normalizeBudget(doc map[string]any) {
+	if spec, ok := doc["spec"].(map[string]any); ok {
+		if limits, ok := spec["limits"].(map[string]any); ok {
+			normalizeDurationFields(limits, "activeDuration", "active_duration")
+		}
+	}
+	if status, ok := doc["status"].(map[string]any); ok {
+		if usage, ok := status["usage"].(map[string]any); ok {
+			normalizeDurationFields(usage, "activeDuration", "active_duration")
+		}
+	}
+}
+
+func normalizeDurationFields(obj map[string]any, keys ...string) {
+	for _, k := range keys {
+		raw, ok := obj[k].(string)
+		if !ok {
+			continue
+		}
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			continue
+		}
+		encoded, err := protoMarshal.Marshal(durationpb.New(d))
+		if err != nil {
+			continue
+		}
+		unquoted, err := strconv.Unquote(string(encoded))
+		if err != nil {
+			continue
+		}
+		obj[k] = unquoted
+	}
+}
+
 // Per-kind YAML methods. Nested messages are handled by protojson as part of
 // their parent, so only the kinds that are encoded on their own need these.
 
@@ -324,6 +402,9 @@ func (m *Model) UnmarshalYAML(n *yaml.Node) error { return unmarshalYAML(n, m, n
 
 func (g *Gateway) MarshalYAML() (any, error)        { return marshalYAML(g) }
 func (g *Gateway) UnmarshalYAML(n *yaml.Node) error { return unmarshalYAML(n, g, nil) }
+
+func (b *Budget) MarshalYAML() (any, error)        { return marshalYAML(b) }
+func (b *Budget) UnmarshalYAML(n *yaml.Node) error { return unmarshalYAML(n, b, normalizeBudget) }
 
 // Workspace binding.
 //

@@ -1,0 +1,75 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package ax.v1alpha1;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/google/ax/pkg/apis/v1alpha1";
+
+// UsageService exposes policy-agnostic active-duration usage telemetry for
+// actors and sessions.
+service UsageService {
+  rpc GetUsage(GetUsageRequest) returns (GetUsageResponse);
+  rpc BatchGetUsage(BatchGetUsageRequest) returns (BatchGetUsageResponse);
+}
+
+// UsageKey identifies either a single Substrate actor or a logical session.
+// Exactly one of actor_uid or session_id must be set.
+message UsageKey {
+  // +k8s:optional
+  // +k8s:format=k8s-short-name
+  string atespace = 1;
+
+  // +k8s:optional
+  // +k8s:unionMember
+  string actor_uid = 2;
+
+  // +k8s:optional
+  // +k8s:unionMember
+  string session_id = 3;
+}
+
+// UsageRecord reports accumulated and effective active duration as of as_of.
+message UsageRecord {
+  UsageKey key = 1;
+  google.protobuf.Duration accumulated_active = 2;
+  google.protobuf.Timestamp active_since = 3;
+  google.protobuf.Timestamp as_of = 4;
+  google.protobuf.Duration effective_active = 5;
+  int32 active_actors = 6;
+}
+
+message GetUsageRequest {
+  // +k8s:required
+  UsageKey key = 1;
+}
+
+message GetUsageResponse {
+  UsageRecord usage = 1;
+}
+
+message BatchGetUsageRequest {
+  // +k8s:required
+  // +k8s:minItems=1
+  // +k8s:maxItems=500
+  repeated UsageKey keys = 1;
+}
+
+message BatchGetUsageResponse {
+  repeated UsageRecord usages = 1;
+}

@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"gopkg.in/yaml.v3"
@@ -736,5 +737,186 @@ spec:
 	}
 	if !proto.Equal(&gw, &again) {
 		t.Errorf("gateway round trip changed:\n%s", out)
+	}
+}
+
+func TestBudget_DurationShimAndRoundTrip(t *testing.T) {
+	cases := []struct {
+		name      string
+		yamlVal   string
+		want      time.Duration
+		wantField string // camelCase or snake_case
+	}{
+		{name: "seconds", yamlVal: `"15s"`, want: 15 * time.Second},
+		{name: "minutes", yamlVal: `"45m"`, want: 45 * time.Minute},
+		{name: "hours", yamlVal: `"2h"`, want: 2 * time.Hour},
+		{name: "hours_and_minutes", yamlVal: `"1h30m"`, want: 90 * time.Minute},
+		{name: "bare_zero_string", yamlVal: `"0"`, want: 0},
+		{name: "zero_seconds", yamlVal: `"0s"`, want: 0},
+		{name: "large_seconds", yamlVal: `"7200s"`, want: 2 * time.Hour},
+		{name: "snake_case_field", yamlVal: `"1h30m"`, want: 90 * time.Minute, wantField: "active_duration"},
+		{name: "negative_passes_through_to_validation", yamlVal: `"-5m"`, want: -5 * time.Minute},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fieldName := tc.wantField
+			if fieldName == "" {
+				fieldName = "activeDuration"
+			}
+			src := `
+apiVersion: ax.io/v1alpha1
+kind: Budget
+metadata:
+  name: b-demo
+  atespace: default
+spec:
+  target:
+    task:
+      name: my-task
+  limits:
+    ` + fieldName + `: ` + tc.yamlVal + `
+status:
+  state: BUDGET_STATE_ACTIVE
+  targetUid: uid-123
+  usage:
+    ` + fieldName + `: ` + tc.yamlVal + `
+  version: 3
+`
+			var b v1alpha1.Budget
+			if err := yaml.Unmarshal([]byte(src), &b); err != nil {
+				t.Fatalf("yaml.Unmarshal() error = %v", err)
+			}
+			lim := b.GetSpec().GetLimits().GetActiveDuration()
+			if lim == nil {
+				t.Fatalf("spec.limits.active_duration is nil, want non-nil (%v)", tc.want)
+			}
+			if lim.AsDuration() != tc.want {
+				t.Errorf("spec.limits.active_duration = %v, want %v", lim.AsDuration(), tc.want)
+			}
+			usg := b.GetStatus().GetUsage().GetActiveDuration()
+			if usg == nil {
+				t.Fatalf("status.usage.active_duration is nil, want non-nil (%v)", tc.want)
+			}
+			if usg.AsDuration() != tc.want {
+				t.Errorf("status.usage.active_duration = %v, want %v", usg.AsDuration(), tc.want)
+			}
+
+			// Round-trip via yaml.Marshal -> yaml.Unmarshal preserves explicit 0s as non-nil.
+			out, err := yaml.Marshal(&b)
+			if err != nil {
+				t.Fatalf("yaml.Marshal: %v", err)
+			}
+			var back v1alpha1.Budget
+			if err := yaml.Unmarshal(out, &back); err != nil {
+				t.Fatalf("round trip unmarshal: %v\n%s", err, out)
+			}
+			if back.GetSpec().GetLimits().GetActiveDuration() == nil {
+				t.Fatalf("round trip dropped active_duration:\n%s", out)
+			}
+			if !proto.Equal(&b, &back) {
+				t.Errorf("round trip changed budget:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestBudget_InvalidDurationRejected(t *testing.T) {
+	src := `
+apiVersion: ax.io/v1alpha1
+kind: Budget
+metadata:
+  name: b-bad
+spec:
+  target:
+    task:
+      name: t1
+  limits:
+    activeDuration: "not-a-duration"
+`
+	var b v1alpha1.Budget
+	err := yaml.Unmarshal([]byte(src), &b)
+	if err == nil {
+		t.Fatal("expected error for invalid duration string, got nil")
+	}
+}
+
+func TestBudget_UnmarshalYAMLLenient(t *testing.T) {
+	doc := `
+apiVersion: ax.io/v1alpha1
+kind: Budget
+metadata:
+  name: b-lenient
+spec:
+  target:
+    task:
+      name: t1
+  limits:
+    activeDuration: "45m"
+    futureField: 123
+`
+	var node yaml.Node
+	if err := yaml.Unmarshal([]byte(doc), &node); err != nil {
+		t.Fatal(err)
+	}
+	var strict v1alpha1.Budget
+	if err := node.Decode(&strict); err == nil {
+		t.Fatal("strict decoding should reject unknown field")
+	}
+	var lenient v1alpha1.Budget
+	if err := v1alpha1.UnmarshalYAMLLenient(&node, &lenient); err != nil {
+		t.Fatalf("UnmarshalYAMLLenient failed: %v", err)
+	}
+	if got := lenient.GetSpec().GetLimits().GetActiveDuration().AsDuration(); got != 45*time.Minute {
+		t.Errorf("active_duration = %v, want 45m", got)
+	}
+}
+
+func TestBudget_ExplicitZeroPreservedOnMarshal(t *testing.T) {
+	b := &v1alpha1.Budget{
+		ApiVersion: v1alpha1.APIVersion,
+		Kind:       v1alpha1.KindBudget,
+		Metadata:   &v1alpha1.ObjectMeta{Name: "zero-b", Atespace: "default"},
+		Spec: &v1alpha1.BudgetSpec{
+			Target: &v1alpha1.BudgetTarget{Task: &v1alpha1.TaskTarget{Name: "t1"}},
+			Limits: &v1alpha1.BudgetLimits{ActiveDuration: durationpb.New(0)},
+		},
+	}
+	out, err := yaml.Marshal(b)
+	if err != nil {
+		t.Fatalf("yaml.Marshal: %v", err)
+	}
+	if !strings.Contains(string(out), "activeDuration: 0s") && !strings.Contains(string(out), `activeDuration: "0s"`) {
+		t.Errorf("marshaled YAML missing explicit 0s:\n%s", out)
+	}
+	var back v1alpha1.Budget
+	if err := yaml.Unmarshal(out, &back); err != nil {
+		t.Fatalf("yaml.Unmarshal: %v", err)
+	}
+	if back.GetSpec().GetLimits().GetActiveDuration() == nil {
+		t.Fatalf("unmarshaled active_duration is nil, want 0s")
+	}
+	if got := back.GetSpec().GetLimits().GetActiveDuration().AsDuration(); got != 0 {
+		t.Errorf("active_duration = %v, want 0", got)
+	}
+}
+
+func TestFormatBudgetState(t *testing.T) {
+	tests := []struct {
+		state v1alpha1.BudgetState
+		want  string
+	}{
+		{v1alpha1.BudgetState_BUDGET_STATE_ACTIVE, "Active"},
+		{v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED, "Exhausted"},
+		{v1alpha1.BudgetState_BUDGET_STATE_INACTIVE, "Inactive"},
+		{v1alpha1.BudgetState_BUDGET_STATE_UNSPECIFIED, "Unknown"},
+	}
+	for _, tc := range tests {
+		b := &v1alpha1.Budget{Status: &v1alpha1.BudgetStatus{State: tc.state}}
+		if got := v1alpha1.FormatBudgetState(b); got != tc.want {
+			t.Errorf("FormatBudgetState(%v) = %q, want %q", tc.state, got, tc.want)
+		}
+	}
+	if got := v1alpha1.FormatBudgetState(nil); got != "Unknown" {
+		t.Errorf("FormatBudgetState(nil) = %q, want Unknown", got)
 	}
 }
