@@ -55,7 +55,16 @@ func TestStoredStatus(t *testing.T) {
 func TestTasksGoThroughHelpers(t *testing.T) {
 	helpers := map[string]bool{
 		"getStoredTask": true, "getTask": true, "listTasks": true,
-		"saveTask": true, "updateTask": true, "deleteTask": true, "findTask": true,
+		"saveTask": true, "saveTaskAndPinBudgets": true,
+		"updateTask": true, "removeTaskCondition": true,
+		"deleteTask": true, "findTask": true,
+	}
+	// Budget and active-window store queries whose names mention "Task" do not
+	// read or write task records in the tasks table.
+	nonTaskStoreMethods := map[string]bool{
+		"ListBudgetsForTask":        true,
+		"LookupTaskActorUID":        true,
+		"FreezeTaskBudgetsOnDelete": true,
 	}
 	files, err := filepath.Glob("*.go")
 	if err != nil {
@@ -77,7 +86,7 @@ func TestTasksGoThroughHelpers(t *testing.T) {
 			}
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				sel, ok := n.(*ast.SelectorExpr)
-				if !ok || !strings.Contains(sel.Sel.Name, "Task") {
+				if !ok || !strings.Contains(sel.Sel.Name, "Task") || nonTaskStoreMethods[sel.Sel.Name] {
 					return true
 				}
 				if recv, ok := sel.X.(*ast.SelectorExpr); ok && recv.Sel.Name == "store" {

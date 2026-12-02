@@ -1088,6 +1088,16 @@ func (f *failSaveTaskStore) SaveTask(ctx context.Context, task *v1alpha1.Task) e
 	return f.Store.SaveTask(ctx, task)
 }
 
+func (f *failSaveTaskStore) SaveTaskAndPinBudgets(ctx context.Context, task *v1alpha1.Task) ([]*v1alpha1.Budget, error) {
+	if f.onSave != nil {
+		f.onSave()
+	}
+	if f.failSave {
+		return nil, errors.New("simulated store failure")
+	}
+	return f.Store.SaveTaskAndPinBudgets(ctx, task)
+}
+
 func TestServer_DeleteTask_SetDeleteTimeError(t *testing.T) {
 	st := &failSaveTaskStore{Store: memory.NewStore()}
 	sub := substratetest.NewServer(t)

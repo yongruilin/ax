@@ -28,11 +28,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/ax/internal/budget"
 	"github.com/google/ax/internal/controller"
 	"github.com/google/ax/internal/server"
 	"github.com/google/ax/internal/store/postgres"
 	"github.com/google/ax/internal/substrate"
 	"github.com/google/ax/internal/telemetry"
+	"github.com/google/ax/internal/usage"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/jackc/pgx/v5/pgconn"
 	"google.golang.org/grpc"
@@ -51,6 +53,7 @@ func main() {
 		substratePlaintext   bool
 		routerURL            string
 		runnerVolumeImage    string
+		usageCollectorAddr   string
 	)
 
 	flag.StringVar(&listenAddr, "addr", ":8080", "HTTP listen address")
@@ -64,6 +67,7 @@ func main() {
 	flag.BoolVar(&substratePlaintext, "substrate-plaintext", false, "Use insecure plaintext gRPC connection to Substrate")
 	flag.StringVar(&routerURL, "router-url", "https://atenet-router.ate-system.svc.cluster.local:443", "Agent Substrate router (atenet-router) base URL, no trailing slash")
 	flag.StringVar(&runnerVolumeImage, "runner-volume-image", "", "Digest-pinned runner volume image (Dockerfile.runner-volume) to mount read-only into task containers and run the runner from (env: AX_RUNNER_VOLUME_IMAGE)")
+	flag.StringVar(&usageCollectorAddr, "usage-collector-addr", "", "Optional remote UsageService gRPC address; empty defaults to the built-in LocalCollector (env: AX_USAGE_COLLECTOR_ADDR)")
 	flag.Parse()
 
 	if envAddr := os.Getenv("ADDR"); envAddr != "" {
@@ -77,6 +81,9 @@ func main() {
 	}
 	if envImage := os.Getenv("AX_RUNNER_VOLUME_IMAGE"); envImage != "" {
 		runnerVolumeImage = envImage
+	}
+	if envUsage := os.Getenv("AX_USAGE_COLLECTOR_ADDR"); envUsage != "" {
+		usageCollectorAddr = envUsage
 	}
 
 	logger := slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
@@ -110,6 +117,7 @@ func main() {
 		"store", describeStore(storeURL),
 		"substrateEndpoint", substrateEndpoint,
 		"runnerVolumeImage", runnerVolumeImage,
+		"usageCollectorAddr", usageCollectorAddr,
 	)
 
 	openCtx, openCancel := context.WithTimeout(context.Background(), time.Minute)
@@ -135,6 +143,21 @@ func main() {
 	}
 	defer subClient.Close()
 
+	var usageCollector usage.Collector
+	if usageCollectorAddr != "" {
+		rc, err := usage.NewRemoteCollector(usageCollectorAddr)
+		if err != nil {
+			slog.Error("initializing remote usage collector", "addr", usageCollectorAddr, "error", err)
+			os.Exit(1)
+		}
+		defer rc.Close()
+		usageCollector = rc
+	} else {
+		usageCollector = usage.NewLocalCollector(backend)
+	}
+
+	budgetCtrl := budget.NewController(backend, backend, usageCollector, subClient)
+
 	manager := controller.NewTaskManager(subClient)
 	manager.RunnerVolumeImage = runnerVolumeImage
 	manager.RouterURL = routerURL
@@ -149,6 +172,8 @@ func main() {
 	srv := server.NewServer(backend, manager, server.Options{
 		Locker:           backend,
 		WorkspaceManager: workspaces,
+		UsageCollector:   usageCollector,
+		BudgetController: budgetCtrl,
 	})
 
 	httpServer := &http.Server{
@@ -161,6 +186,8 @@ func main() {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+
+	budgetCtrl.Start(ctx)
 
 	go func() {
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -186,11 +213,16 @@ func main() {
 	<-ctx.Done()
 	slog.Info("shutting down ax-server")
 
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Drain HTTP/gRPC requests and in-flight budget SuspendActor workers before
+	// deferred close calls tear down Substrate, UsageCollector, and PostgreSQL.
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer shutdownCancel()
 	_ = httpServer.Shutdown(shutdownCtx)
 	if metricsServer != nil {
 		_ = metricsServer.Shutdown(shutdownCtx)
+	}
+	if err := budgetCtrl.Shutdown(shutdownCtx); err != nil {
+		slog.Warn("draining budget controller timed out", "error", err)
 	}
 }
 

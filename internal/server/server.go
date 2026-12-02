@@ -26,11 +26,13 @@ import (
 	"time"
 
 	"github.com/google/ax/internal/apivalidation"
+	"github.com/google/ax/internal/budget"
 	"github.com/google/ax/internal/controller"
 	"github.com/google/ax/internal/lock"
 	"github.com/google/ax/internal/store"
 	"github.com/google/ax/internal/substrate"
 	"github.com/google/ax/internal/telemetry"
+	"github.com/google/ax/internal/usage"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"github.com/google/uuid"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
@@ -51,15 +53,25 @@ type Options struct {
 	// When omitted, NewServer constructs one backed by taskManager's Substrate
 	// client and Locker; it has no SetupRunner, so it does not pre-warm.
 	WorkspaceManager *controller.WorkspaceManager
+	// UsageCollector reads policy-agnostic active-duration usage telemetry.
+	// When omitted, NewServer constructs an in-process usage.LocalCollector
+	// backed by s.
+	UsageCollector usage.Collector
+	// BudgetController enforces active_duration limits on governed tasks.
+	// When omitted, NewServer constructs one wired to s, Locker, UsageCollector,
+	// and taskManager.Client().
+	BudgetController *budget.Controller
 }
 
 // Server provides the gRPC API for AX.
 type Server struct {
 	v1alpha1.UnimplementedAXServer
-	store       store.Store
-	locker      lock.Locker
-	taskManager *controller.TaskManager
-	workspaces  *controller.WorkspaceManager
+	store            store.Store
+	locker           lock.Locker
+	taskManager      *controller.TaskManager
+	workspaces       *controller.WorkspaceManager
+	usageCollector   usage.Collector
+	budgetController *budget.Controller
 	// substrate is the taskManager's client. It is read for the parts of a
 	// task's status owned by its actor, which the store never holds.
 	substrate  *substrate.Client
@@ -86,24 +98,40 @@ func NewServer(s store.Store, taskManager *controller.TaskManager, opts ...Optio
 			Store:  s,
 		})
 	}
+	usageCollector := opt.UsageCollector
+	if usageCollector == nil {
+		usageCollector = usage.NewLocalCollector(s)
+	}
+	budgetCtrl := opt.BudgetController
+	if budgetCtrl == nil {
+		budgetCtrl = budget.NewController(s, locker, usageCollector, taskManager.Client())
+	}
 
 	srv := &Server{
-		store:       s,
-		locker:      locker,
-		taskManager: taskManager,
-		workspaces:  workspaces,
-		substrate:   taskManager.Client(),
+		store:            s,
+		locker:           locker,
+		taskManager:      taskManager,
+		workspaces:       workspaces,
+		usageCollector:   usageCollector,
+		budgetController: budgetCtrl,
+		substrate:        taskManager.Client(),
 	}
 	srv.grpcServer = grpc.NewServer(grpc.StatsHandler(telemetry.ServerStatsHandler(func() map[string]grpc.ServiceInfo {
 		return srv.grpcServer.GetServiceInfo()
 	})))
 	v1alpha1.RegisterAXServer(srv.grpcServer, srv)
+	v1alpha1.RegisterUsageServiceServer(srv.grpcServer, usage.NewServer(usageCollector))
 	return srv
 }
 
 // GRPCServer returns the underlying gRPC server instance.
 func (s *Server) GRPCServer() *grpc.Server {
 	return s.grpcServer
+}
+
+// BudgetController returns the Budget Controller wired into the server.
+func (s *Server) BudgetController() *budget.Controller {
+	return s.budgetController
 }
 
 // Handler returns the HTTP handler for the server, routing gRPC and HTTP health checks.
@@ -183,6 +211,15 @@ func (s *Server) CreateTask(ctx context.Context, req *v1alpha1.CreateTaskRequest
 	task.Metadata.Atespace = atespace
 	taskName := task.Metadata.GetName()
 
+	// Trigger budget expiry after the task lock is released (LIFO defer order)
+	// if any newly-pinned budget has a 0s limit.
+	var triggerExpiry bool
+	defer func() {
+		if triggerExpiry && s.budgetController != nil {
+			s.budgetController.TriggerExpiry()
+		}
+	}()
+
 	// Acquire exclusive lock for this task.
 	unlock, err := s.locker.Lock(ctx, "task", atespace, taskName)
 	if err != nil {
@@ -251,6 +288,8 @@ func (s *Server) CreateTask(ctx context.Context, req *v1alpha1.CreateTaskRequest
 		return nil, substrateError(err, "provisioning task on substrate")
 	}
 	// The task is stored, and so created, only now that its actor exists.
+	// Capture the actor UID before storedStatus strips Substrate-owned fields.
+	actorUID := task.GetStatus().GetActorUid()
 	now := timestamppb.Now()
 	task.Metadata.CreateTime = now
 	task.Metadata.Uid = uuid.NewString()
@@ -258,10 +297,12 @@ func (s *Server) CreateTask(ctx context.Context, req *v1alpha1.CreateTaskRequest
 	if task.Spec.SessionId == "" {
 		task.Spec.SessionId = task.Metadata.Uid
 	}
-	if err := s.saveNewTask(ctx, task, workspace, gateway); err != nil {
+	hasZeroLimit, err := s.saveNewTask(ctx, task, actorUID, workspace, gateway)
+	if err != nil {
 		s.deleteFailedCreate(ctx, task)
 		return nil, err
 	}
+	triggerExpiry = hasZeroLimit
 
 	// Report the actor as it is now, as GetTask would.
 	s.applyActor(ctx, task)
@@ -278,26 +319,47 @@ func (s *Server) deleteFailedCreate(ctx context.Context, task *v1alpha1.Task) {
 	}
 }
 
-// saveNewTask stores the task that CreateTask has provisioned. DeleteWorkspace
-// and DeleteGateway refuse an object that a stored task binds, so the
-// Workspace and the Gateway stay locked while the task is stored, and the
-// save fails if either was deleted since CreateTask read it.
-func (s *Server) saveNewTask(ctx context.Context, task *v1alpha1.Task, workspace *v1alpha1.Workspace, gateway *v1alpha1.Gateway) error {
+// saveNewTask stores the task that CreateTask has provisioned, pins any
+// unbound non-INACTIVE budgets targeting it, and ensures a 0ms closed
+// actor_active_windows row exists so task_uid -> actor_uid lookups work before
+// the first resume. DeleteWorkspace and DeleteGateway refuse an object that a
+// stored task binds, so the Workspace and the Gateway stay locked while the
+// task is stored, and the save fails if either was deleted since CreateTask
+// read it.
+func (s *Server) saveNewTask(ctx context.Context, task *v1alpha1.Task, actorUID string, workspace *v1alpha1.Workspace, gateway *v1alpha1.Gateway) (bool, error) {
 	atespace := task.GetMetadata().GetAtespace()
 	unlockWorkspace, err := lockBound(ctx, s, "workspace", atespace, workspace, s.store.GetWorkspace)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer unlockWorkspace()
 	unlockGateway, err := lockBound(ctx, s, "gateway", atespace, gateway, s.store.GetGateway)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer unlockGateway()
-	if err := s.saveTask(ctx, task); err != nil {
-		return status.Errorf(codes.Internal, "saving task: %v", err)
+	pinned, err := s.saveTaskAndPinBudgets(ctx, task)
+	if err != nil {
+		return false, status.Errorf(codes.Internal, "saving task: %v", err)
 	}
-	return nil
+	if actorUID != "" {
+		if err := s.store.EnsureActorWindow(ctx, atespace, actorUID, task.GetMetadata().GetName(), task.GetMetadata().GetUid(), task.GetSpec().GetSessionId()); err != nil {
+			slog.Warn("ensuring actor active window on task create failed",
+				"atespace", atespace,
+				"task", task.GetMetadata().GetName(),
+				"actor_uid", actorUID,
+				"error", err,
+			)
+		}
+	}
+	hasZeroLimit := false
+	for _, b := range pinned {
+		if lim := b.GetSpec().GetLimits().GetActiveDuration(); lim != nil && lim.AsDuration() == 0 {
+			hasZeroLimit = true
+			break
+		}
+	}
+	return hasZeroLimit, nil
 }
 
 // lockBound takes the shared lock of bound, the Workspace or Gateway that a new
@@ -329,13 +391,15 @@ func (s *Server) DeleteTask(ctx context.Context, req *v1alpha1.DeleteTaskRequest
 	}
 	atespace := atespaceOrDefault(req.Atespace)
 
-	task, unlock, err := s.lockStoredTask(ctx, atespace, req.Name)
+	// Strict global lock order: budget (sorted) -> task.
+	task, _, unlock, err := s.lockTaskWithGoverningBudgets(ctx, atespace, req.Name)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
 
-	// Mark the task with delete_time while actor cleanup is in progress.
+	// Mark the task with delete_time while actor cleanup is in progress so
+	// concurrent CreateBudget calls cannot pin to the deleting task.
 	if task.Metadata == nil {
 		task.Metadata = &v1alpha1.ObjectMeta{Atespace: atespace, Name: req.Name}
 	}
@@ -344,7 +408,10 @@ func (s *Server) DeleteTask(ctx context.Context, req *v1alpha1.DeleteTaskRequest
 		return nil, status.Errorf(codes.Internal, "updating task delete_time: %v", err)
 	}
 
-	if err := s.deleteTask(ctx, task); err != nil {
+	// Capture actorUID before DeleteTask removes the actor from Substrate.
+	actorUID := s.resolveTaskActorUIDBestEffort(ctx, atespace, req.Name, task.GetMetadata().GetUid())
+
+	if err := s.deleteTask(ctx, task, actorUID); err != nil {
 		return nil, err
 	}
 	return &emptypb.Empty{}, nil
@@ -365,8 +432,14 @@ func (s *Server) SuspendTask(ctx context.Context, req *v1alpha1.SuspendTaskReque
 	if task.Status == nil {
 		task.Status = &v1alpha1.TaskStatus{}
 	}
+	actorUID := s.resolveTaskActorUIDBestEffort(ctx, atespace, req.Name, task.GetMetadata().GetUid())
 	if err := s.taskManager.Suspend(ctx, task); err != nil {
 		return nil, substrateError(err, "suspending task on substrate")
+	}
+	if actorUID != "" {
+		if _, err := s.store.CloseActiveWindow(ctx, atespace, actorUID); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return nil, status.Errorf(codes.Internal, "closing active window: %v", err)
+		}
 	}
 	if err := s.clearStoredTaskState(ctx, task); err != nil {
 		return nil, err
@@ -383,7 +456,8 @@ func (s *Server) ResumeTask(ctx context.Context, req *v1alpha1.ResumeTaskRequest
 	}
 	atespace := atespaceOrDefault(req.Atespace)
 
-	task, unlock, err := s.lockStoredTask(ctx, atespace, req.Name)
+	// Strict global lock order: budget (sorted) -> task.
+	task, budgets, unlock, err := s.lockTaskWithGoverningBudgets(ctx, atespace, req.Name)
 	if err != nil {
 		return nil, err
 	}
@@ -393,11 +467,38 @@ func (s *Server) ResumeTask(ctx context.Context, req *v1alpha1.ResumeTaskRequest
 		task.Status = &v1alpha1.TaskStatus{}
 	}
 
+	actorUID, err := s.enforceBudgetsBeforeResume(ctx, atespace, task, budgets)
+	if err != nil {
+		return nil, err
+	}
+
+	// All governing budgets passed: release any budget hold and strip stale
+	// WithinBudget conditions from both stored and in-memory task status before
+	// resuming the actor.
+	if err := s.budgetController.Holder().Release(ctx, atespace, req.Name, budget.HoldReasonBudget); err != nil {
+		return nil, status.Errorf(codes.Internal, "releasing budget hold for task %s/%s: %v", atespace, req.Name, err)
+	}
+	task.Status.Conditions = store.RemoveCondition(task.Status.Conditions, v1alpha1.ConditionWithinBudget)
+	if err := s.removeTaskCondition(ctx, atespace, req.Name, v1alpha1.ConditionWithinBudget); err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, status.Errorf(codes.Internal, "clearing WithinBudget condition: %v", err)
+	}
+
 	ws, err := s.fetchWorkspace(ctx, atespace, task)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.taskManager.Resume(ctx, task, ws); err != nil {
+	onResumed := controller.WithOnActorResumed(func(hookCtx context.Context, t *v1alpha1.Task, resumedActorUID string) error {
+		uid := resumedActorUID
+		if uid == "" {
+			uid = actorUID
+		}
+		if uid == "" {
+			return nil
+		}
+		_, err := s.store.OpenActiveWindow(hookCtx, atespace, uid, req.Name, t.GetMetadata().GetUid(), t.GetSpec().GetSessionId())
+		return err
+	})
+	if err := s.taskManager.Resume(ctx, task, ws, onResumed); err != nil {
 		slog.Error("resuming task on substrate failed", "atespace", atespace, "task", req.Name, "error", err)
 		return nil, substrateError(err, "resuming task on substrate")
 	}
@@ -541,10 +642,25 @@ func (s *Server) saveTask(ctx context.Context, task *v1alpha1.Task) error {
 	return s.store.SaveTask(ctx, stored)
 }
 
+// saveTaskAndPinBudgets stores task without its Substrate-owned status and
+// atomically pins any unbound non-INACTIVE task budgets to task.Metadata.Uid.
+// task is not modified.
+func (s *Server) saveTaskAndPinBudgets(ctx context.Context, task *v1alpha1.Task) ([]*v1alpha1.Budget, error) {
+	stored := proto.Clone(task).(*v1alpha1.Task)
+	stored.Status = storedStatus(task.Status)
+	return s.store.SaveTaskAndPinBudgets(ctx, stored)
+}
+
 // updateTask stores a task's status without its Substrate-owned parts. st is
 // not modified.
 func (s *Server) updateTask(ctx context.Context, atespace, name string, st *v1alpha1.TaskStatus) error {
 	return s.store.UpdateTaskStatus(ctx, atespace, name, storedStatus(st))
+}
+
+// removeTaskCondition removes an AX-owned condition (such as WithinBudget) from
+// the stored task without touching unrelated conditions or Substrate-owned fields.
+func (s *Server) removeTaskCondition(ctx context.Context, atespace, name, condType string) error {
+	return s.store.RemoveTaskCondition(ctx, atespace, name, condType)
 }
 
 // storedStatus returns the part of a task's status that AX owns and stores. The
@@ -569,9 +685,10 @@ func storedStatus(st *v1alpha1.TaskStatus) *v1alpha1.TaskStatus {
 	return out
 }
 
-// deleteTask removes a task's actor and templates from Substrate, then its
-// record from the store. It returns a gRPC status error.
-func (s *Server) deleteTask(ctx context.Context, task *v1alpha1.Task) error {
+// deleteTask removes a task's actor and templates from Substrate, freezes any
+// governing budgets to INACTIVE with their final snapshotted usage, and removes
+// the task record from the store. It returns a gRPC status error.
+func (s *Server) deleteTask(ctx context.Context, task *v1alpha1.Task, actorUID string) error {
 	atespace := task.GetMetadata().GetAtespace()
 	name := task.GetMetadata().GetName()
 	if err := s.taskManager.DeleteTask(ctx, task); err != nil {
@@ -585,6 +702,9 @@ func (s *Server) deleteTask(ctx context.Context, task *v1alpha1.Task) error {
 			return err
 		}
 		return status.Errorf(codes.Internal, "cleaning up substrate resources for task %s/%s: %v", atespace, name, err)
+	}
+	if _, err := s.store.FreezeTaskBudgetsOnDelete(ctx, atespace, name, task.GetMetadata().GetUid(), actorUID); err != nil {
+		return status.Errorf(codes.Internal, "freezing task budgets: %v", err)
 	}
 	if err := s.store.DeleteTask(ctx, atespace, name); err != nil {
 		return status.Errorf(codes.Internal, "deleting task record: %v", err)
