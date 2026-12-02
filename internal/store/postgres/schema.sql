@@ -68,3 +68,53 @@ BEGIN
         ALTER TABLE locks ADD PRIMARY KEY (key, token);
     END IF;
 END $$;
+
+CREATE TABLE IF NOT EXISTS budgets (
+    atespace        text        NOT NULL,
+    name            text        NOT NULL,
+    target_kind     text        NOT NULL,
+    target_value    text        NOT NULL,
+    target_uid      text        NOT NULL DEFAULT '',
+    state           text        NOT NULL DEFAULT 'ACTIVE',
+    limit_active_ms bigint,
+    version         bigint      NOT NULL DEFAULT 1,
+    claim_until     timestamptz,
+    data            jsonb       NOT NULL,
+    saved_at        timestamptz NOT NULL,
+    PRIMARY KEY (atespace, name)
+);
+CREATE INDEX IF NOT EXISTS budgets_atespace_saved_at_idx
+    ON budgets (atespace, saved_at DESC, name);
+CREATE UNIQUE INDEX IF NOT EXISTS budgets_task_unpinned_uniq
+    ON budgets (atespace, target_value)
+    WHERE target_kind = 'task' AND target_uid = '' AND state <> 'INACTIVE';
+CREATE UNIQUE INDEX IF NOT EXISTS budgets_task_pinned_uniq
+    ON budgets (atespace, target_uid)
+    WHERE target_kind = 'task' AND target_uid <> '' AND state <> 'INACTIVE';
+CREATE INDEX IF NOT EXISTS budgets_target_lookup_idx
+    ON budgets (atespace, target_kind, target_uid, target_value)
+    WHERE state <> 'INACTIVE';
+
+CREATE TABLE IF NOT EXISTS actor_active_windows (
+    atespace                text        NOT NULL,
+    actor_uid               text        NOT NULL,
+    task_name               text        NOT NULL,
+    task_uid                text        NOT NULL,
+    session_id              text        NOT NULL DEFAULT '',
+    accumulated_active_ms   bigint      NOT NULL DEFAULT 0,
+    active_since            timestamptz,
+    projected_exhaustion_at timestamptz,
+    updated_at              timestamptz NOT NULL,
+    PRIMARY KEY (atespace, actor_uid)
+);
+CREATE INDEX IF NOT EXISTS actor_active_windows_expiry_idx
+    ON actor_active_windows (projected_exhaustion_at)
+    WHERE active_since IS NOT NULL AND projected_exhaustion_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS actor_active_windows_open_idx
+    ON actor_active_windows (atespace, task_name)
+    WHERE active_since IS NOT NULL;
+CREATE INDEX IF NOT EXISTS actor_active_windows_session_idx
+    ON actor_active_windows (atespace, session_id)
+    WHERE session_id <> '';
+CREATE INDEX IF NOT EXISTS actor_active_windows_task_uid_idx
+    ON actor_active_windows (atespace, task_uid);

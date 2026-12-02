@@ -31,6 +31,7 @@ import (
 
 	"github.com/google/ax/internal/controller"
 	"github.com/google/ax/internal/substrate"
+	"github.com/google/ax/internal/substrate/substratetest"
 	"github.com/google/ax/internal/workspace"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"github.com/google/ax/runner"
@@ -1759,4 +1760,98 @@ func conditionMessage(task *v1alpha1.Task, condType string) string {
 		}
 	}
 	return ""
+}
+
+func TestTaskManager_CreateCapturesActorUIDAndResumeHookOrdering(t *testing.T) {
+	ctx := t.Context()
+	sub := substratetest.NewServer(t)
+
+	var events []string
+	var mu sync.Mutex
+	record := func(ev string) {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, ev)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST "+v1alpha1.RunnerTaskPath, func(w http.ResponseWriter, r *http.Request) {
+		record("pushToRunner")
+		w.WriteHeader(http.StatusAccepted)
+	})
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	runnerSrv := httptest.NewServer(mux)
+	t.Cleanup(runnerSrv.Close)
+
+	manager := controller.NewTaskManager(sub.Client())
+	manager.RouterURL = runnerSrv.URL
+	manager.WorkspaceReadyTimeout = 2 * time.Second
+
+	task := &v1alpha1.Task{
+		ApiVersion: v1alpha1.APIVersion,
+		Kind:       v1alpha1.KindTask,
+		Metadata:   &v1alpha1.ObjectMeta{Name: "hook-task", Atespace: "default"},
+		Spec: &v1alpha1.TaskSpec{
+			Profile: &v1alpha1.Profile{Image: "us-docker.pkg.dev/p/img@sha256:deadbeef"},
+		},
+	}
+
+	// 1. Create must capture actor.Metadata.Uid onto task.Status.ActorUid.
+	if err := manager.Create(ctx, task, nil, nil); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	wantActorUID := "actor-uid-default/hook-task"
+	if got := task.GetStatus().GetActorUid(); got != wantActorUID {
+		t.Fatalf("Create task.Status.ActorUid = %q, want %q", got, wantActorUID)
+	}
+
+	// 2. Resume fires OnActorResumed immediately after ResumeActor (BEFORE pushToRunner).
+	var gotHookUID string
+	if err := manager.Resume(ctx, task, nil, controller.WithOnActorResumed(func(_ context.Context, _ *v1alpha1.Task, actorUID string) error {
+		record("onActorResumed")
+		gotHookUID = actorUID
+		// Actor must already be RUNNING on Substrate when hook runs.
+		if a, ok := sub.Actor("default", "hook-task"); !ok || a.GetStatus().GetState() != ateapipb.ActorState_ACTOR_STATE_RUNNING {
+			t.Errorf("expected actor RUNNING when OnActorResumed runs, got %v (ok=%v)", a.GetStatus().GetState(), ok)
+		}
+		return nil
+	})); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if gotHookUID != wantActorUID {
+		t.Errorf("OnActorResumed actorUID = %q, want %q", gotHookUID, wantActorUID)
+	}
+	mu.Lock()
+	gotEvents := append([]string(nil), events...)
+	mu.Unlock()
+	if len(gotEvents) != 2 || gotEvents[0] != "onActorResumed" || gotEvents[1] != "pushToRunner" {
+		t.Fatalf("event ordering = %v, want [onActorResumed pushToRunner]", gotEvents)
+	}
+
+	// 3. When OnActorResumed returns an error, Resume rolls back via SuspendActor and skips pushToRunner.
+	if err := manager.Suspend(ctx, task); err != nil {
+		t.Fatalf("Suspend: %v", err)
+	}
+	mu.Lock()
+	events = nil
+	mu.Unlock()
+
+	hookErr := errors.New("window open failed")
+	err := manager.Resume(ctx, task, nil, controller.WithOnActorResumed(func(_ context.Context, _ *v1alpha1.Task, _ string) error {
+		return hookErr
+	}))
+	if !errors.Is(err, hookErr) {
+		t.Fatalf("Resume error = %v, want wrapping %v", err, hookErr)
+	}
+	if a, ok := sub.Actor("default", "hook-task"); !ok || a.GetStatus().GetState() != ateapipb.ActorState_ACTOR_STATE_SUSPENDED {
+		t.Fatalf("expected actor rolled back to SUSPENDED after hook failure, got %v (ok=%v)", a.GetStatus().GetState(), ok)
+	}
+	mu.Lock()
+	gotEvents = append([]string(nil), events...)
+	mu.Unlock()
+	if len(gotEvents) != 0 {
+		t.Fatalf("expected pushToRunner not called on hook failure, got events %v", gotEvents)
+	}
 }

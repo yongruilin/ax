@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/google/ax/internal/store"
 	"github.com/google/ax/pkg/apis/v1alpha1"
@@ -42,17 +43,32 @@ type MemoryStore struct {
 	models     map[string]*v1alpha1.Model
 	workspaces map[string]*v1alpha1.Workspace
 	gateways   map[string]*v1alpha1.Gateway
+	budgets    map[string]*budgetEntry
+	windows    map[string]*store.ActiveWindow
+	now        func() time.Time
 }
 
 var _ store.Store = (*MemoryStore)(nil)
 
 // NewStore creates a new in-memory Store.
 func NewStore() *MemoryStore {
+	return NewStoreWithClock(nil)
+}
+
+// NewStoreWithClock creates a new in-memory Store using clock as its time
+// source (defaulting to time.Now().UTC() when clock is nil).
+func NewStoreWithClock(clock func() time.Time) *MemoryStore {
+	if clock == nil {
+		clock = func() time.Time { return time.Now().UTC() }
+	}
 	return &MemoryStore{
 		tasks:      make(map[string]*v1alpha1.Task),
 		models:     make(map[string]*v1alpha1.Model),
 		workspaces: make(map[string]*v1alpha1.Workspace),
 		gateways:   make(map[string]*v1alpha1.Gateway),
+		budgets:    make(map[string]*budgetEntry),
+		windows:    make(map[string]*store.ActiveWindow),
+		now:        clock,
 	}
 }
 

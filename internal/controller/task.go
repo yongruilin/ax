@@ -90,6 +90,28 @@ type TaskManager struct {
 	// GatewayStore resolves Workspace.spec.setup.gateway if a task profile
 	// override triggers a lazy Workspace snapshot build during CreateTask.
 	GatewayStore GatewayStore
+
+	// OnActorResumed, when set, runs immediately after Substrate ResumeActor
+	// succeeds (before pushing the task to the runner or polling readiness).
+	// If it returns a non-nil error, Resume attempts a best-effort rollback
+	// via SuspendActor and aborts. Per-call WithOnActorResumed overrides this.
+	OnActorResumed func(ctx context.Context, task *v1alpha1.Task, actorUID string) error
+}
+
+// ResumeOption configures a single TaskManager.Resume invocation.
+type ResumeOption func(*resumeConfig)
+
+type resumeConfig struct {
+	onActorResumed func(ctx context.Context, task *v1alpha1.Task, actorUID string) error
+}
+
+// WithOnActorResumed registers a callback invoked immediately after Substrate
+// ResumeActor returns nil and before pushing the task to the runner. If fn
+// returns an error, Resume rolls back with a best-effort SuspendActor and fails.
+func WithOnActorResumed(fn func(ctx context.Context, task *v1alpha1.Task, actorUID string) error) ResumeOption {
+	return func(cfg *resumeConfig) {
+		cfg.onActorResumed = fn
+	}
 }
 
 // NewTaskManager creates a new TaskManager.
@@ -199,9 +221,12 @@ func (m *TaskManager) ensureSubstrateResources(ctx context.Context, task *v1alph
 		}
 	}
 
-	_, err = m.client.EnsureActorFromTag(ctx, atespace, actorName, templateAtespace, templateName, sourceTag)
+	actor, err := m.client.EnsureActorFromTag(ctx, atespace, actorName, templateAtespace, templateName, sourceTag)
 	if err != nil {
 		return fmt.Errorf("ensuring actor: %w", err)
+	}
+	if uid := actor.GetMetadata().GetUid(); uid != "" {
+		task.Status.ActorUid = uid
 	}
 
 	task.Status.AteTemplate = &v1alpha1.ObjectRef{
@@ -313,7 +338,14 @@ func (m *TaskManager) recoverActor(ctx context.Context, atespace, actorName stri
 // (substrate.IsTransientError): the task is not running, and resuming again
 // repeats the push. A runner that accepted the task and is still working when
 // the wait ends is not an error.
-func (m *TaskManager) Resume(ctx context.Context, task *v1alpha1.Task, ws *v1alpha1.Workspace) error {
+func (m *TaskManager) Resume(ctx context.Context, task *v1alpha1.Task, ws *v1alpha1.Workspace, opts ...ResumeOption) error {
+	cfg := resumeConfig{onActorResumed: m.OnActorResumed}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
 	atespace, actorName := task.Metadata.Atespace, task.Metadata.Name
 	if err := m.recoverActor(ctx, atespace, actorName); err != nil {
 		return err
@@ -321,9 +353,27 @@ func (m *TaskManager) Resume(ctx context.Context, task *v1alpha1.Task, ws *v1alp
 
 	// Resume the Actor to activate container execution.
 	slog.Info("resuming actor on Substrate worker", "actor", actorName)
-	_, workerIP, err := m.client.ResumeActor(ctx, atespace, actorName)
+	actor, workerIP, err := m.client.ResumeActor(ctx, atespace, actorName)
 	if err != nil {
 		return fmt.Errorf("resuming actor: %w", err)
+	}
+	actorUID := actor.GetMetadata().GetUid()
+	if actorUID != "" {
+		if task.Status == nil {
+			task.Status = &v1alpha1.TaskStatus{}
+		}
+		task.Status.ActorUid = actorUID
+	}
+	if cfg.onActorResumed != nil {
+		if hookErr := cfg.onActorResumed(ctx, task, actorUID); hookErr != nil {
+			rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			if suspErr := m.client.SuspendActor(rollbackCtx, atespace, actorName); suspErr != nil {
+				slog.Warn("rolling back actor after OnActorResumed hook failed",
+					"atespace", atespace, "actor", actorName, "error", suspErr)
+			}
+			return fmt.Errorf("recording actor resume: %w", hookErr)
+		}
 	}
 
 	// The actor runs from a template shared by every task with its profile, so

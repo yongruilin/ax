@@ -56,4 +56,18 @@ const (
 	Atespace = attribute.Key("ate.atespace")
 	// ActorUID is the UID of the task's actor, named as Substrate names it.
 	ActorUID = attribute.Key("ate.actor.uid")
+
+	// BudgetName is the budget's metadata.name. Keep off metrics.
+	BudgetName = attribute.Key("ax.budget.name")
+	// BudgetUID is the budget's metadata.uid. Keep off metrics.
+	BudgetUID = attribute.Key("ax.budget.uid")
+	// BudgetDimension is the low-cardinality budget limit dimension (for
+	// example "active_duration").
+	BudgetDimension = attribute.Key("ax.budget.dimension")
+	// BudgetTargetKind is the low-cardinality target kind ("task" or "session").
+	BudgetTargetKind = attribute.Key("ax.budget.target.kind")
+	// BudgetTargetName is the budget target's name or session ID. Keep off metrics.
+	BudgetTargetName = attribute.Key("ax.budget.target.name")
+	// BudgetTargetUID is the pinned target UID (status.target_uid). Keep off metrics.
+	BudgetTargetUID = attribute.Key("ax.budget.target.uid")
 )
