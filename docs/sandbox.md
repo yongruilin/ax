@@ -40,6 +40,12 @@ When a task sets `spec.debug: true`, port 80 also serves the [Agent Substrate gu
 - **Process service**: start, inspect, stream output from, and kill processes. This is what powers `ax ssh`.
 - **File system service**: streaming file reads and writes inside the workspace.
 
+## Agent service
+
+A task whose command is an agent can serve [`AgentService`](../pkg/apis/v1alpha1/agent_service.proto) on `127.0.0.1:7777`, over gRPC without TLS. The runner forwards the gRPC requests for `ax.v1alpha1.AgentService` that arrive on port 80 to that address, so the agent is reached from outside the sandbox like the runner itself, through the atenet router. This needs no `spec.debug`. While nothing listens on the address, the requests fail with `UNAVAILABLE`.
+
+`ax-uniharness` is such a command. It serves one session with Claude Code or Codex and keeps it under `$AX_WORKSPACE/.ax/uniharness`, so the session continues after the task is suspended and resumed. See [Agents](agents.md).
+
 ## Environment provided to your command
 
 | Variable | Value |

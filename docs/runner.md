@@ -68,6 +68,8 @@ The `/workspace` volume is what survives suspend and resume. Agent Substrate sna
 
 **Serve guest services only when asked.** When `spec.debug` is true, the runner should also serve the [Agent Substrate guest services](https://github.com/agent-substrate/env) over gRPC on port 80, multiplexed with the HTTP endpoints using `h2c`. This is what `ax ssh` connects to. When `spec.debug` is false, leave them off. They allow arbitrary process execution and file access inside the sandbox, and `ax ssh` refuses to connect to a task that has not opted in.
 
+**Forward `AgentService` to the task's agent.** A command that is an agent serves [`AgentService`](../pkg/apis/v1alpha1/agent_service.proto) on `127.0.0.1:7777`, over gRPC without TLS. Forward the gRPC requests for `ax.v1alpha1.AgentService` that arrive on port 80 to that address, whether or not `spec.debug` is set, and answer them with the gRPC status `UNAVAILABLE` while nothing listens there. The AX server reaches the agent of a session's task this way, and takes `UNAVAILABLE` to mean that the agent is still starting. See [Agents](agents.md).
+
 ## The default runner
 
 `ax-runner` lives in `cmd/ax-runner` and is a thin wrapper over the `runner` Go package. It implements everything above and is documented from the inside in [Sandbox](sandbox.md). Its image, built from `Dockerfile.runner`, is Python 3.12 with `git`, `curl`, and `openssh-client` installed.

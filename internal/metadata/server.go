@@ -15,6 +15,7 @@
 package metadata
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -36,7 +37,8 @@ import (
 // Server is the cloud-style metadata server running inside the task actor container.
 // It runs two listeners. The probe listener on all interfaces serves /healthz and
 // /readyz, the push endpoints when ServerOptions.AcceptPushes is set, and the
-// guest gRPC services when debug is enabled, all multiplexed on one port. The
+// guest gRPC services when debug is enabled, all multiplexed on one port. It also
+// forwards AgentService requests to the task's agent. The
 // metadata listener serves the /metadata endpoints on loopback only, so they are
 // reachable from inside the container and nowhere else.
 type Server struct {
@@ -44,6 +46,7 @@ type Server struct {
 	metadataServer      *http.Server
 	probeAddr           string // bound address of the probe listener, set by Start
 	metadataAddr        string // bound address of the metadata listener, set by Start
+	closeAgentProxy     func()
 	grpcServer          *grpc.Server
 	grpcCleanup         func()
 	guestCfg            guest.Config
@@ -84,6 +87,9 @@ type ServerOptions struct {
 	// Pushes. The first setup push and the first task push are accepted;
 	// repeating either is acknowledged again, and different work is refused.
 	AcceptPushes bool
+	// AgentServiceAddr is where the task's agent serves AgentService. Defaults
+	// to v1alpha1.AgentServiceAddr.
+	AgentServiceAddr string
 }
 
 // NewServer creates a new metadata and guest server serving the task and its
@@ -103,7 +109,9 @@ func NewServer(port int, task *v1alpha1.Task, ws *v1alpha1.Workspace, opts ...Se
 		guestCfg.LogDir = opt.LogDir
 	}
 
+	agentProxy, closeAgentProxy := newAgentProxy(cmp.Or(opt.AgentServiceAddr, v1alpha1.AgentServiceAddr))
 	s := &Server{
+		closeAgentProxy:     closeAgentProxy,
 		guestCfg:            guestCfg,
 		task:                task,
 		workspace:           ws,
@@ -136,6 +144,12 @@ func NewServer(port int, task *v1alpha1.Task, ws *v1alpha1.Workspace, opts ...Se
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		isGRPC := r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc")
+		// AgentService is served by the task's agent, not by the runner. It
+		// needs no spec.debug: a task that runs an agent means it to be used.
+		if isGRPC && strings.HasPrefix(r.URL.Path, agentServicePrefix) {
+			agentProxy.ServeHTTP(w, r)
+			return
+		}
 		s.mu.RLock()
 		grpcSrv := s.grpcServer
 		s.mu.RUnlock()
@@ -241,6 +255,7 @@ func (s *Server) Stop(ctx context.Context) error {
 	wg.Go(func() { probeErr = s.server.Shutdown(ctx) })
 	wg.Go(func() { metadataErr = s.metadataServer.Shutdown(ctx) })
 	wg.Wait()
+	s.closeAgentProxy()
 	return errors.Join(probeErr, metadataErr)
 }
 
