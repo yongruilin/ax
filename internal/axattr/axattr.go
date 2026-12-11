@@ -34,6 +34,8 @@ const (
 	TaskID = attribute.Key("ax.task.id")
 	// TaskName is the task's metadata.name.
 	TaskName = attribute.Key("ax.task.name")
+	// TaskUID is the task's metadata.uid.
+	TaskUID = attribute.Key("ax.task.uid")
 	// TaskPhase is the task's status.phase, for example Running.
 	TaskPhase = attribute.Key("ax.task.phase")
 	// TaskResidency is where the task's actor is in its lifecycle: queued,
@@ -50,6 +52,13 @@ const (
 	TaskExitCode = attribute.Key("ax.task.exit_code")
 	// TaskSignal is the signal that ended the task's command.
 	TaskSignal = attribute.Key("ax.task.signal")
+
+	// BudgetName is the budget's metadata.name. Identity attribute: keep off metrics.
+	BudgetName = attribute.Key("ax.budget.name")
+	// BudgetUID is the budget's metadata.uid. Identity attribute: keep off metrics.
+	BudgetUID = attribute.Key("ax.budget.uid")
+	// BudgetUnit is a budget usage unit key (for example "tokens" or "tool_calls").
+	BudgetUnit = attribute.Key("ax.budget.unit")
 
 	// Atespace is the atespace of the task and its actor, named as Substrate
 	// names it.

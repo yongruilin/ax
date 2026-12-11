@@ -98,3 +98,44 @@ BEGIN
         ALTER TABLE locks ADD PRIMARY KEY (key, token);
     END IF;
 END $$;
+
+-- Budgets and cumulative usage metering ledger.
+CREATE TABLE IF NOT EXISTS budgets (
+    atespace text        NOT NULL,
+    name     text        NOT NULL,
+    state    text        NOT NULL DEFAULT 'ACTIVE',
+    data     jsonb       NOT NULL,
+    saved_at timestamptz NOT NULL,
+    PRIMARY KEY (atespace, name)
+);
+CREATE INDEX IF NOT EXISTS budgets_atespace_saved_at_idx ON budgets (atespace, saved_at DESC, name);
+
+CREATE TABLE IF NOT EXISTS task_budgets (
+    atespace    text    NOT NULL,
+    task_uid    text    NOT NULL,
+    task_name   text    NOT NULL,
+    budget_name text    NOT NULL,
+    deleted     boolean NOT NULL DEFAULT false,
+    PRIMARY KEY (atespace, task_uid, budget_name)
+);
+CREATE INDEX IF NOT EXISTS task_budgets_budget_idx ON task_budgets (atespace, budget_name, deleted);
+
+CREATE TABLE IF NOT EXISTS usage_ledger (
+    atespace   text        NOT NULL,
+    task_uid   text        NOT NULL,
+    unit       text        NOT NULL,
+    backend_id text        NOT NULL,
+    epoch_id   text        NOT NULL,
+    max_seen   bigint      NOT NULL DEFAULT 0,
+    updated_at timestamptz NOT NULL,
+    PRIMARY KEY (atespace, task_uid, unit, backend_id, epoch_id)
+);
+CREATE INDEX IF NOT EXISTS usage_ledger_task_unit_idx ON usage_ledger (atespace, task_uid, unit);
+
+CREATE TABLE IF NOT EXISTS task_agent_cursors (
+    atespace   text        NOT NULL,
+    task_uid   text        NOT NULL,
+    last_seq   bigint      NOT NULL DEFAULT 0,
+    updated_at timestamptz NOT NULL,
+    PRIMARY KEY (atespace, task_uid)
+);

@@ -49,7 +49,7 @@ func openTest(t *testing.T, opts Options) *Store {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if _, err := s.pool.Exec(ctx, `TRUNCATE tasks, workspaces, gateways, models, session_events, sessions, locks`); err != nil {
+	if _, err := s.pool.Exec(ctx, `TRUNCATE tasks, workspaces, gateways, models, session_events, sessions, locks, budgets, task_budgets, usage_ledger, task_agent_cursors`); err != nil {
 		t.Fatalf("truncating tables: %v", err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
@@ -59,7 +59,7 @@ func openTest(t *testing.T, opts Options) *Store {
 func TestCreateSchemaConcurrent(t *testing.T) {
 	s := openTest(t, Options{})
 	ctx := context.Background()
-	if _, err := s.pool.Exec(ctx, `DROP TABLE tasks, workspaces, gateways, models, session_events, sessions, locks`); err != nil {
+	if _, err := s.pool.Exec(ctx, `DROP TABLE tasks, workspaces, gateways, models, session_events, sessions, locks, budgets, task_budgets, usage_ledger, task_agent_cursors`); err != nil {
 		t.Fatal(err)
 	}
 	// Simulate several replicas starting at once.
@@ -401,6 +401,11 @@ func TestSaveTaskPreservesUnspecifiedState(t *testing.T) {
 func TestSessions(t *testing.T) {
 	s := openTest(t, Options{})
 	storetest.TestSessions(t, s)
+}
+
+func TestBudgets(t *testing.T) {
+	s := openTest(t, Options{})
+	storetest.TestBudgets(t, s)
 }
 
 func TestListTaskNamesByWorkspaceAndGateway(t *testing.T) {

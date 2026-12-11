@@ -178,6 +178,10 @@ func TestSessions(t *testing.T) {
 	storetest.TestSessions(t, memory.NewStore())
 }
 
+func TestBudgets(t *testing.T) {
+	storetest.TestBudgets(t, memory.NewStore())
+}
+
 func TestListTaskNamesByWorkspaceAndGateway(t *testing.T) {
 	ctx := t.Context()
 	s := memory.NewStore()

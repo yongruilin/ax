@@ -55,6 +55,10 @@ type MemoryStore struct {
 	workspaces       map[string]*v1alpha1.Workspace
 	gateways         map[string]*v1alpha1.Gateway
 	sessions         map[string]*storedSession
+	budgets          map[string]*v1alpha1.Budget
+	taskBudgets      map[taskBudgetKey]*taskBudgetRow
+	usageLedger      map[usageLedgerKey]int64
+	taskAgentCursors map[taskUIDKey]int64
 }
 
 type storedSession struct {
@@ -75,6 +79,10 @@ func NewStore() *MemoryStore {
 		workspaces:       make(map[string]*v1alpha1.Workspace),
 		gateways:         make(map[string]*v1alpha1.Gateway),
 		sessions:         make(map[string]*storedSession),
+		budgets:          make(map[string]*v1alpha1.Budget),
+		taskBudgets:      make(map[taskBudgetKey]*taskBudgetRow),
+		usageLedger:      make(map[usageLedgerKey]int64),
+		taskAgentCursors: make(map[taskUIDKey]int64),
 	}
 }
 
