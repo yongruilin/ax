@@ -27,6 +27,9 @@ AX_RUNNER_IMAGE ?= $(AX_IMAGE_REPO)/ax-runner:$(IMAGE_TAG)
 # Image holding only the runner binary, mounted read-only into task containers;
 # see Dockerfile.runner-volume.
 AX_RUNNER_VOLUME_BUILD_IMAGE ?= $(AX_IMAGE_REPO)/ax-runner-volume:$(IMAGE_TAG)
+# Base image for a default agent image: ax-uniharness without an agent CLI;
+# see Dockerfile.uniharness and docs/agents.md.
+AX_UNIHARNESS_IMAGE ?= $(AX_IMAGE_REPO)/ax-uniharness:$(IMAGE_TAG)
 # Digest-pinned runner volume image that `make deploy` configures ax-server to
 # mount into task containers. `make images` prints the value to export.
 AX_RUNNER_VOLUME_IMAGE ?=
@@ -61,25 +64,29 @@ check-image-repo:
 		echo "error: AX_IMAGE_REPO is not set (e.g. AX_IMAGE_REPO=gcr.io/my-project)"; exit 1; \
 	fi
 
-# Cross-compile ax-server and ax-runner for linux/$(IMAGE_ARCH), then build
-# and push their container images.
+# Cross-compile ax-server, ax-runner and ax-uniharness for linux/$(IMAGE_ARCH),
+# then build and push their container images.
 images: check-image-repo
 	@if [ -z "$(CONTAINER_CLI)" ]; then \
 		echo "error: neither podman nor docker found in PATH (or set CONTAINER_CLI)"; exit 1; \
 	fi
-	@echo "==> Cross-compiling ax-server and ax-runner for linux/$(IMAGE_ARCH)..."
+	@echo "==> Cross-compiling ax-server, ax-runner and ax-uniharness for linux/$(IMAGE_ARCH)..."
 	@mkdir -p bin/linux_$(IMAGE_ARCH)
 	GOOS=linux GOARCH=$(IMAGE_ARCH) CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/linux_$(IMAGE_ARCH)/ax-server ./cmd/ax-server
 	GOOS=linux GOARCH=$(IMAGE_ARCH) CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/linux_$(IMAGE_ARCH)/ax-runner ./cmd/ax-runner
+	GOOS=linux GOARCH=$(IMAGE_ARCH) CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/linux_$(IMAGE_ARCH)/ax-uniharness ./cmd/ax-uniharness
 	@echo "==> Building $(AX_SERVER_IMAGE) using $(CONTAINER_CLI)..."
 	$(CONTAINER_CLI) build --platform linux/$(IMAGE_ARCH) --build-arg TARGETARCH=$(IMAGE_ARCH) -t $(AX_SERVER_IMAGE) -f Dockerfile.server .
 	@echo "==> Building $(AX_RUNNER_IMAGE) using $(CONTAINER_CLI)..."
 	$(CONTAINER_CLI) build --platform linux/$(IMAGE_ARCH) --build-arg TARGETARCH=$(IMAGE_ARCH) -t $(AX_RUNNER_IMAGE) -f Dockerfile.runner .
 	@echo "==> Building $(AX_RUNNER_VOLUME_BUILD_IMAGE) using $(CONTAINER_CLI)..."
 	$(CONTAINER_CLI) build --platform linux/$(IMAGE_ARCH) --build-arg TARGETARCH=$(IMAGE_ARCH) -t $(AX_RUNNER_VOLUME_BUILD_IMAGE) -f Dockerfile.runner-volume .
+	@echo "==> Building $(AX_UNIHARNESS_IMAGE) using $(CONTAINER_CLI)..."
+	$(CONTAINER_CLI) build --platform linux/$(IMAGE_ARCH) --build-arg TARGETARCH=$(IMAGE_ARCH) -t $(AX_UNIHARNESS_IMAGE) -f Dockerfile.uniharness .
 	$(call push_image,$(AX_SERVER_IMAGE),ax-server)
 	$(call push_image,$(AX_RUNNER_IMAGE),ax-runner)
 	$(call push_image,$(AX_RUNNER_VOLUME_BUILD_IMAGE),ax-runner-volume)
+	$(call push_image,$(AX_UNIHARNESS_IMAGE),ax-uniharness)
 	@echo ""
 	@echo "==> Pushed images. To deploy exactly these builds, run:"
 	@echo ""
@@ -89,6 +96,10 @@ images: check-image-repo
 	@echo "==> The ax-runner image, for a task's spec.profile.image:"
 	@echo ""
 	@echo "    $(AX_RUNNER_IMAGE)@$$(cat bin/ax-runner.digest)"
+	@echo ""
+	@echo "==> The ax-uniharness image, a base for a default agent image (docs/agents.md):"
+	@echo ""
+	@echo "    $(AX_UNIHARNESS_IMAGE)@$$(cat bin/ax-uniharness.digest)"
 	@echo ""
 
 # Build and push only the runner volume image (see Dockerfile.runner-volume)

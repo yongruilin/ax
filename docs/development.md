@@ -13,7 +13,7 @@ To install a prebuilt release binary without Go or a source checkout, follow the
 ```bash
 make build                 # bin/ax, bin/ax-server
 make install               # install the ax CLI into $(go env GOPATH)/bin
-make images                # build and push ax-server, ax-runner, and ax-runner-volume to $AX_IMAGE_REPO
+make images                # build and push ax-server, ax-runner, ax-runner-volume, and ax-uniharness to $AX_IMAGE_REPO
 ```
 
 ### Using locally built images

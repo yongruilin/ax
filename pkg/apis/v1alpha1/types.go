@@ -358,6 +358,11 @@ const (
 	RunnerTaskPath = "/runner/v1alpha1/task"
 )
 
+// AgentServiceAddr is where the agent of a task serves AgentService inside the
+// sandbox, over cleartext HTTP/2. The runner forwards the AgentService
+// requests that reach the task on port 80 to it.
+const AgentServiceAddr = "127.0.0.1:7777"
+
 // WorkspacePath returns the task command's working directory: the bound
 // workspace's path when set, otherwise DefaultWorkspacePath.
 func (s *TaskSpec) WorkspacePath() string {
