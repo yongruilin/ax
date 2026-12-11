@@ -530,7 +530,20 @@ func (s *Server) executeRun(
 	// turn, so an input that is canceled or fails still reports the tokens
 	// it used.
 	var used tokenCounts
+	var toolCalls int64
 	sawText := false
+	// inputID names the input in the usage events below. Whoever adds up the
+	// usage of a session counts each input once, by its latest total.
+	inputID := uuid.NewString()
+	publishUsage := func() {
+		s.publishLocked(sess, &v1alpha1.Event{
+			Type: &v1alpha1.Event_Usage{Usage: &v1alpha1.UsageEvent{
+				InputId:   inputID,
+				Usage:     used.usage(),
+				ToolCalls: toolCalls,
+			}},
+		})
+	}
 
 	emit := func(ev EmitEvent) {
 		sess.mu.Lock()
@@ -548,7 +561,18 @@ func (s *Server) executeRun(
 			}
 			s.publishLocked(sess, ev.Event)
 		}
+		// Publish the input's usage as it grows, so that a budget can stop
+		// the input before it ends. A tool call and the tokens of its model
+		// turn go into one event.
+		before := used
 		used.add(ev.Usage, ev.Cumulative)
+		toolUse := ev.Event.GetToolUse() != nil
+		if toolUse {
+			toolCalls++
+		}
+		if toolUse || used != before {
+			publishUsage()
+		}
 	}
 
 	out, err := s.cfg.Runner.Run(ctx, req, emit)
@@ -558,6 +582,7 @@ func (s *Server) executeRun(
 	if out.NativeSessionID != "" {
 		sess.nativeID = out.NativeSessionID
 	}
+	before := used
 	used.add(out.Usage, true)
 	finalUsage := used.usage()
 	finishedAt := time.Now().UTC()
@@ -584,6 +609,9 @@ func (s *Server) executeRun(
 	finalState := v1alpha1.SessionState_SESSION_STATE_CLOSED
 	if !sess.closed {
 		finalState = v1alpha1.SessionState_SESSION_STATE_IDLE
+		if used != before {
+			publishUsage()
+		}
 		sess.pb.State = v1alpha1.SessionState_SESSION_STATE_IDLE
 		s.publishLocked(sess, &v1alpha1.Event{
 			Type: &v1alpha1.Event_State{State: &v1alpha1.SessionStateEvent{
@@ -591,6 +619,7 @@ func (s *Server) executeRun(
 				Compaction: req.Compact,
 				Error:      errMsg,
 				Usage:      finalUsage,
+				InputId:    inputID,
 			}},
 		})
 		s.saveLocked(sess)

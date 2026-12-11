@@ -193,16 +193,29 @@ func TestAgentServiceLifecycleAndUsage(t *testing.T) {
 	})
 	// The event that ends the input carries its usage.
 	var toolUses int
+	var usageEvs []*v1alpha1.UsageEvent
 	for _, ev := range evs {
 		if ev.GetToolUse() != nil {
 			toolUses++
+		}
+		if u := ev.GetUsage(); u != nil {
+			usageEvs = append(usageEvs, u)
 		}
 	}
 	if toolUses != 1 {
 		t.Fatalf("got %d tool use events, want 1: %v", toolUses, evs)
 	}
-	if u := evs[len(evs)-1].GetState().GetUsage(); u.GetTotalTokens() != 2500 || u.GetCachedTokens() != 800 {
+	ended := evs[len(evs)-1].GetState()
+	if u := ended.GetUsage(); u.GetTotalTokens() != 2500 || u.GetCachedTokens() != 800 {
 		t.Fatalf("usage of the input = %v, want 2500 total and 800 cached tokens", u)
+	}
+	// The tool call and the tokens of its model turn are one usage event,
+	// which names the input as the event that ends it does.
+	if len(usageEvs) != 1 || usageEvs[0].GetToolCalls() != 1 || usageEvs[0].GetUsage().GetTotalTokens() != 2500 {
+		t.Fatalf("usage events = %v, want one with 1 tool call and 2500 total tokens", usageEvs)
+	}
+	if id := usageEvs[0].GetInputId(); !isUUID(id) || id != ended.GetInputId() {
+		t.Fatalf("input IDs: usage event %q, end of input %q; want the same UUID", id, ended.GetInputId())
 	}
 
 	// CompactSession succeeds and emits usage.
@@ -347,9 +360,13 @@ done
 		return ev.GetState().GetState() == v1alpha1.SessionState_SESSION_STATE_IDLE
 	})
 	var toolResults []*v1alpha1.ToolResultEvent
+	var usageEvs []*v1alpha1.UsageEvent
 	for _, ev := range evs {
 		if tr := ev.GetToolResult(); tr != nil {
 			toolResults = append(toolResults, tr)
+		}
+		if u := ev.GetUsage(); u != nil {
+			usageEvs = append(usageEvs, u)
 		}
 	}
 	if len(toolResults) != 2 || toolResults[0].GetCallId() != "call_1" || toolResults[0].GetTool() != "Grep" || toolResults[0].GetIsError() ||
@@ -361,6 +378,16 @@ done
 	want := &v1alpha1.Usage{InputTokens: 2400, OutputTokens: 600, CachedTokens: 800, TotalTokens: 3000}
 	if got := evs[len(evs)-1].GetState().GetUsage(); !proto.Equal(got, want) {
 		t.Fatalf("usage of the input = %v, want %v", got, want)
+	}
+	// Each model turn publishes the input's total so far, with its tool call.
+	if len(usageEvs) != 2 {
+		t.Fatalf("got %d usage events (%v), want 2", len(usageEvs), usageEvs)
+	}
+	if u := usageEvs[0]; u.GetToolCalls() != 1 || u.GetUsage().GetTotalTokens() != 1500 || u.GetUsage().GetCachedTokens() != 400 {
+		t.Fatalf("usage after turn 1 = %v, want 1 tool call, 1500 total and 400 cached tokens", u)
+	}
+	if u := usageEvs[1]; u.GetToolCalls() != 2 || !proto.Equal(u.GetUsage(), want) {
+		t.Fatalf("usage after turn 2 = %v, want 2 tool calls and %v", u, want)
 	}
 	lastSeq := evs[len(evs)-1].GetSeq()
 	s1.Shutdown()
