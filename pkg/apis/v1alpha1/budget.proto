@@ -1,0 +1,125 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package ax.v1alpha1;
+
+import "pkg/apis/v1alpha1/common.proto";
+
+option go_package = "github.com/google/ax/pkg/apis/v1alpha1";
+
+// BudgetRef binds a Task to a Budget in the same atespace.
+message BudgetRef {
+  // +k8s:required
+  // +k8s:format=k8s-short-name
+  string name = 1;
+}
+
+// Budget defines cumulative usage limits shared across one or more Tasks in an
+// atespace. Reaching any limit transitions the budget to EXHAUSTED, suspends
+// bound active tasks, and blocks ResumeTask until limits are raised via
+// UpdateBudget.
+message Budget {
+  string api_version = 1;
+  string kind = 2;
+  // +k8s:required
+  ObjectMeta metadata = 3;
+  // +k8s:required
+  BudgetSpec spec = 4;
+  // Set by the server; ignored on input.
+  //
+  // +k8s:optional
+  BudgetStatus status = 5;
+}
+
+message BudgetSpec {
+  // Mutable cumulative limits (>= 1 entry, every value >= 0).
+  // Well-known keys are "tokens" and "tool_calls"; custom keys are
+  // domain-prefixed (e.g. "example.com/inference_cost_micros").
+  //
+  // +k8s:required
+  // +k8s:customValidation # >= 1 entry, valid unit keys, values >= 0
+  map<string, int64> limits = 1;
+}
+
+enum BudgetState {
+  BUDGET_STATE_UNSPECIFIED = 0;
+  BUDGET_STATE_ACTIVE = 1;
+  BUDGET_STATE_EXHAUSTED = 2;
+}
+
+message BudgetStatus {
+  BudgetState state = 1;
+  string message = 2;
+  // Aggregate cumulative spend across all bound tasks.
+  map<string, int64> usage = 3;
+  // Health conditions (e.g. MeteringHealthy for external-unit budgets).
+  repeated Condition conditions = 4;
+}
+
+// --- RPC Request & Response Messages ---
+
+message GetBudgetRequest {
+  string atespace = 1;
+  string name = 2;
+}
+
+message ListBudgetsRequest {
+  string atespace = 1;
+  // Maximum number of budgets to return; the server may return fewer. If unset,
+  // at most 50 are returned. Values above 1000 are coerced to 1000.
+  //
+  // +k8s:optional
+  // +k8s:minimum=1
+  int32 page_size = 2;
+  // Page token from a previous ListBudgets response. Leave empty for the first
+  // page.
+  string page_token = 3;
+}
+
+message ListBudgetsResponse {
+  repeated Budget budgets = 1;
+  // Token for the next page. Empty if this is the last page.
+  string next_page_token = 2;
+}
+
+message CreateBudgetRequest {
+  // +k8s:required
+  Budget budget = 1;
+}
+
+message UpdateBudgetRequest {
+  // +k8s:required
+  Budget budget = 1;
+}
+
+message DeleteBudgetRequest {
+  string atespace = 1;
+  string name = 2;
+}
+
+message GetTaskUsageRequest {
+  string atespace = 1;
+  string name = 2;
+}
+
+// TaskUsage reports cumulative usage for a single Task across budget-limited
+// and live-metered units.
+message TaskUsage {
+  // Cumulative usage keyed in the same namespace as Budget.spec.limits.
+  map<string, int64> usage = 1;
+  // Keys in usage served live from the current aggregator epoch only.
+  repeated string current_epoch_only_units = 2;
+}

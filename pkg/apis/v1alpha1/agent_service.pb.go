@@ -464,6 +464,7 @@ type Event struct {
 	//	*Event_Error
 	//	*Event_PermissionRequest
 	//	*Event_PermissionResponse
+	//	*Event_Usage
 	Type          isEvent_Type `protobuf_oneof:"type"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -601,6 +602,15 @@ func (x *Event) GetPermissionResponse() *PermissionResponseEvent {
 	return nil
 }
 
+func (x *Event) GetUsage() *UsageEvent {
+	if x != nil {
+		if x, ok := x.Type.(*Event_Usage); ok {
+			return x.Usage
+		}
+	}
+	return nil
+}
+
 type isEvent_Type interface {
 	isEvent_Type()
 }
@@ -651,6 +661,11 @@ type Event_PermissionResponse struct {
 	PermissionResponse *PermissionResponseEvent `protobuf:"bytes,108,opt,name=permission_response,json=permissionResponse,proto3,oneof"`
 }
 
+type Event_Usage struct {
+	// Cumulative token and tool-call usage for an in-flight or completed input.
+	Usage *UsageEvent `protobuf:"bytes,109,opt,name=usage,proto3,oneof"`
+}
+
 func (*Event_State) isEvent_Type() {}
 
 func (*Event_Input) isEvent_Type() {}
@@ -669,6 +684,8 @@ func (*Event_PermissionRequest) isEvent_Type() {}
 
 func (*Event_PermissionResponse) isEvent_Type() {}
 
+func (*Event_Usage) isEvent_Type() {}
+
 // SessionStateEvent is a change of the session's state. The change that ends
 // an input or a compaction carries its error and usage.
 type SessionStateEvent struct {
@@ -683,7 +700,10 @@ type SessionStateEvent struct {
 	// completed.
 	Error string `protobuf:"bytes,3,opt,name=error,proto3" json:"error,omitempty"`
 	// Token usage of the input or compaction, when the agent reports it.
-	Usage         *Usage `protobuf:"bytes,4,opt,name=usage,proto3" json:"usage,omitempty"`
+	Usage *Usage `protobuf:"bytes,4,opt,name=usage,proto3" json:"usage,omitempty"`
+	// Immutable UUID identifying the input (epoch) that ended, matching
+	// UsageEvent.input_id for idempotent budget accounting.
+	InputId       string `protobuf:"bytes,5,opt,name=input_id,json=inputId,proto3" json:"input_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -744,6 +764,13 @@ func (x *SessionStateEvent) GetUsage() *Usage {
 		return x.Usage
 	}
 	return nil
+}
+
+func (x *SessionStateEvent) GetInputId() string {
+	if x != nil {
+		return x.InputId
+	}
+	return ""
 }
 
 // InputEvent is an input to a session: what the client sends in a
@@ -1166,19 +1193,100 @@ func (x *PermissionResponseEvent) GetMessage() string {
 	return ""
 }
 
+// UsageEvent reports cumulative token and tool-call usage within a single
+// input (epoch). Emitted mid-input after each LLM turn or tool call so
+// budget controllers can enforce limits before a multi-step turn completes.
+type UsageEvent struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Immutable UUID identifying the input (epoch) within the session.
+	InputId string `protobuf:"bytes,1,opt,name=input_id,json=inputId,proto3" json:"input_id,omitempty"`
+	// Cumulative token usage for input_id, normalized to OTel GenAI inclusive
+	// semantics (input_tokens includes cached reads and cache writes).
+	Usage *Usage `protobuf:"bytes,2,opt,name=usage,proto3" json:"usage,omitempty"`
+	// Cumulative LLM tool_use calls made during input_id.
+	ToolCalls     int64 `protobuf:"varint,3,opt,name=tool_calls,json=toolCalls,proto3" json:"tool_calls,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UsageEvent) Reset() {
+	*x = UsageEvent{}
+	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UsageEvent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UsageEvent) ProtoMessage() {}
+
+func (x *UsageEvent) ProtoReflect() protoreflect.Message {
+	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UsageEvent.ProtoReflect.Descriptor instead.
+func (*UsageEvent) Descriptor() ([]byte, []int) {
+	return file_pkg_apis_v1alpha1_agent_service_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *UsageEvent) GetInputId() string {
+	if x != nil {
+		return x.InputId
+	}
+	return ""
+}
+
+func (x *UsageEvent) GetUsage() *Usage {
+	if x != nil {
+		return x.Usage
+	}
+	return nil
+}
+
+func (x *UsageEvent) GetToolCalls() int64 {
+	if x != nil {
+		return x.ToolCalls
+	}
+	return 0
+}
+
 type CreateSessionRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Atespace of the session. Defaults to "default".
 	Atespace string `protobuf:"bytes,1,opt,name=atespace,proto3" json:"atespace,omitempty"`
 	// ID of the new session. Must be a UUID. Empty generates one.
-	SessionId     string `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	SessionId string `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// Name of an existing task that runs the session's agent, instead of a new
+	// task of the default agent. The session's ID is the task's spec.sessionId,
+	// so session_id must be empty or equal to it. The task's budgets apply to
+	// the session. Cannot be set together with budgets.
+	//
+	// +k8s:optional
+	// +k8s:format=k8s-short-name
+	TaskName string `protobuf:"bytes,3,opt,name=task_name,json=taskName,proto3" json:"task_name,omitempty"`
+	// Budgets that the session's new task binds. Cannot be set together with
+	// task_name.
+	//
+	// +k8s:optional
+	// +k8s:maxItems=8
+	Budgets       []*BudgetRef `protobuf:"bytes,4,rep,name=budgets,proto3" json:"budgets,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CreateSessionRequest) Reset() {
 	*x = CreateSessionRequest{}
-	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[13]
+	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1190,7 +1298,7 @@ func (x *CreateSessionRequest) String() string {
 func (*CreateSessionRequest) ProtoMessage() {}
 
 func (x *CreateSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[13]
+	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1203,7 +1311,7 @@ func (x *CreateSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateSessionRequest.ProtoReflect.Descriptor instead.
 func (*CreateSessionRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_agent_service_proto_rawDescGZIP(), []int{13}
+	return file_pkg_apis_v1alpha1_agent_service_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *CreateSessionRequest) GetAtespace() string {
@@ -1218,6 +1326,20 @@ func (x *CreateSessionRequest) GetSessionId() string {
 		return x.SessionId
 	}
 	return ""
+}
+
+func (x *CreateSessionRequest) GetTaskName() string {
+	if x != nil {
+		return x.TaskName
+	}
+	return ""
+}
+
+func (x *CreateSessionRequest) GetBudgets() []*BudgetRef {
+	if x != nil {
+		return x.Budgets
+	}
+	return nil
 }
 
 type SendRequest struct {
@@ -1240,7 +1362,7 @@ type SendRequest struct {
 
 func (x *SendRequest) Reset() {
 	*x = SendRequest{}
-	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[14]
+	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1252,7 +1374,7 @@ func (x *SendRequest) String() string {
 func (*SendRequest) ProtoMessage() {}
 
 func (x *SendRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[14]
+	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1265,7 +1387,7 @@ func (x *SendRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SendRequest.ProtoReflect.Descriptor instead.
 func (*SendRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_agent_service_proto_rawDescGZIP(), []int{14}
+	return file_pkg_apis_v1alpha1_agent_service_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *SendRequest) GetAtespace() string {
@@ -1307,7 +1429,7 @@ type GetSessionRequest struct {
 
 func (x *GetSessionRequest) Reset() {
 	*x = GetSessionRequest{}
-	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[15]
+	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1319,7 +1441,7 @@ func (x *GetSessionRequest) String() string {
 func (*GetSessionRequest) ProtoMessage() {}
 
 func (x *GetSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[15]
+	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1332,7 +1454,7 @@ func (x *GetSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSessionRequest.ProtoReflect.Descriptor instead.
 func (*GetSessionRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_agent_service_proto_rawDescGZIP(), []int{15}
+	return file_pkg_apis_v1alpha1_agent_service_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *GetSessionRequest) GetAtespace() string {
@@ -1362,7 +1484,7 @@ type StreamEventsRequest struct {
 
 func (x *StreamEventsRequest) Reset() {
 	*x = StreamEventsRequest{}
-	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[16]
+	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1374,7 +1496,7 @@ func (x *StreamEventsRequest) String() string {
 func (*StreamEventsRequest) ProtoMessage() {}
 
 func (x *StreamEventsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[16]
+	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1387,7 +1509,7 @@ func (x *StreamEventsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamEventsRequest.ProtoReflect.Descriptor instead.
 func (*StreamEventsRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_agent_service_proto_rawDescGZIP(), []int{16}
+	return file_pkg_apis_v1alpha1_agent_service_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *StreamEventsRequest) GetAtespace() string {
@@ -1422,7 +1544,7 @@ type CancelRequest struct {
 
 func (x *CancelRequest) Reset() {
 	*x = CancelRequest{}
-	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[17]
+	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1434,7 +1556,7 @@ func (x *CancelRequest) String() string {
 func (*CancelRequest) ProtoMessage() {}
 
 func (x *CancelRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[17]
+	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1447,7 +1569,7 @@ func (x *CancelRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelRequest.ProtoReflect.Descriptor instead.
 func (*CancelRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_agent_service_proto_rawDescGZIP(), []int{17}
+	return file_pkg_apis_v1alpha1_agent_service_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *CancelRequest) GetAtespace() string {
@@ -1481,7 +1603,7 @@ type AnswerPermissionRequest struct {
 
 func (x *AnswerPermissionRequest) Reset() {
 	*x = AnswerPermissionRequest{}
-	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[18]
+	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1493,7 +1615,7 @@ func (x *AnswerPermissionRequest) String() string {
 func (*AnswerPermissionRequest) ProtoMessage() {}
 
 func (x *AnswerPermissionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[18]
+	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1506,7 +1628,7 @@ func (x *AnswerPermissionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AnswerPermissionRequest.ProtoReflect.Descriptor instead.
 func (*AnswerPermissionRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_agent_service_proto_rawDescGZIP(), []int{18}
+	return file_pkg_apis_v1alpha1_agent_service_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *AnswerPermissionRequest) GetAtespace() string {
@@ -1555,7 +1677,7 @@ type CompactSessionRequest struct {
 
 func (x *CompactSessionRequest) Reset() {
 	*x = CompactSessionRequest{}
-	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[19]
+	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1567,7 +1689,7 @@ func (x *CompactSessionRequest) String() string {
 func (*CompactSessionRequest) ProtoMessage() {}
 
 func (x *CompactSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[19]
+	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1580,7 +1702,7 @@ func (x *CompactSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompactSessionRequest.ProtoReflect.Descriptor instead.
 func (*CompactSessionRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_agent_service_proto_rawDescGZIP(), []int{19}
+	return file_pkg_apis_v1alpha1_agent_service_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *CompactSessionRequest) GetAtespace() string {
@@ -1615,7 +1737,7 @@ type CompactionResponse struct {
 
 func (x *CompactionResponse) Reset() {
 	*x = CompactionResponse{}
-	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[20]
+	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1627,7 +1749,7 @@ func (x *CompactionResponse) String() string {
 func (*CompactionResponse) ProtoMessage() {}
 
 func (x *CompactionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[20]
+	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1640,7 +1762,7 @@ func (x *CompactionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompactionResponse.ProtoReflect.Descriptor instead.
 func (*CompactionResponse) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_agent_service_proto_rawDescGZIP(), []int{20}
+	return file_pkg_apis_v1alpha1_agent_service_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *CompactionResponse) GetState() SessionState {
@@ -1689,7 +1811,7 @@ type DeleteSessionRequest struct {
 
 func (x *DeleteSessionRequest) Reset() {
 	*x = DeleteSessionRequest{}
-	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[21]
+	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1701,7 +1823,7 @@ func (x *DeleteSessionRequest) String() string {
 func (*DeleteSessionRequest) ProtoMessage() {}
 
 func (x *DeleteSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[21]
+	mi := &file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1714,7 +1836,7 @@ func (x *DeleteSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSessionRequest.ProtoReflect.Descriptor instead.
 func (*DeleteSessionRequest) Descriptor() ([]byte, []int) {
-	return file_pkg_apis_v1alpha1_agent_service_proto_rawDescGZIP(), []int{21}
+	return file_pkg_apis_v1alpha1_agent_service_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *DeleteSessionRequest) GetAtespace() string {
@@ -1735,7 +1857,7 @@ var File_pkg_apis_v1alpha1_agent_service_proto protoreflect.FileDescriptor
 
 const file_pkg_apis_v1alpha1_agent_service_proto_rawDesc = "" +
 	"\n" +
-	"%pkg/apis/v1alpha1/agent_service.proto\x12\vax.v1alpha1\x1a\x1bgoogle/protobuf/empty.proto\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xbd\x02\n" +
+	"%pkg/apis/v1alpha1/agent_service.proto\x12\vax.v1alpha1\x1a\x1bgoogle/protobuf/empty.proto\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1epkg/apis/v1alpha1/budget.proto\"\xbd\x02\n" +
 	"\aSession\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1a\n" +
 	"\batespace\x18\x02 \x01(\tR\batespace\x12/\n" +
@@ -1756,7 +1878,7 @@ const file_pkg_apis_v1alpha1_agent_service_proto_rawDesc = "" +
 	"\x05title\x18\x03 \x01(\tR\x05title\x12-\n" +
 	"\x05input\x18\x04 \x01(\v2\x17.google.protobuf.StructR\x05input\x12;\n" +
 	"\vcreate_time\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"createTime\"\x87\x05\n" +
+	"createTime\"\xb8\x05\n" +
 	"\x05Event\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x03R\x03seq\x12.\n" +
 	"\x04time\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\x04time\x126\n" +
@@ -1769,15 +1891,17 @@ const file_pkg_apis_v1alpha1_agent_service_proto_rawDesc = "" +
 	"toolResult\x12/\n" +
 	"\x05error\x18j \x01(\v2\x17.ax.v1alpha1.ErrorEventH\x00R\x05error\x12T\n" +
 	"\x12permission_request\x18k \x01(\v2#.ax.v1alpha1.PermissionRequestEventH\x00R\x11permissionRequest\x12W\n" +
-	"\x13permission_response\x18l \x01(\v2$.ax.v1alpha1.PermissionResponseEventH\x00R\x12permissionResponseB\x06\n" +
-	"\x04typeJ\x04\b\x03\x10d\"\xa4\x01\n" +
+	"\x13permission_response\x18l \x01(\v2$.ax.v1alpha1.PermissionResponseEventH\x00R\x12permissionResponse\x12/\n" +
+	"\x05usage\x18m \x01(\v2\x17.ax.v1alpha1.UsageEventH\x00R\x05usageB\x06\n" +
+	"\x04typeJ\x04\b\x03\x10d\"\xbf\x01\n" +
 	"\x11SessionStateEvent\x12/\n" +
 	"\x05state\x18\x01 \x01(\x0e2\x19.ax.v1alpha1.SessionStateR\x05state\x12\x1e\n" +
 	"\n" +
 	"compaction\x18\x02 \x01(\bR\n" +
 	"compaction\x12\x14\n" +
 	"\x05error\x18\x03 \x01(\tR\x05error\x12(\n" +
-	"\x05usage\x18\x04 \x01(\v2\x12.ax.v1alpha1.UsageR\x05usage\" \n" +
+	"\x05usage\x18\x04 \x01(\v2\x12.ax.v1alpha1.UsageR\x05usage\x12\x19\n" +
+	"\binput_id\x18\x05 \x01(\tR\ainputId\" \n" +
 	"\n" +
 	"InputEvent\x12\x12\n" +
 	"\x04text\x18\x01 \x01(\tR\x04text\"!\n" +
@@ -1802,11 +1926,19 @@ const file_pkg_apis_v1alpha1_agent_service_proto_rawDesc = "" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04tool\x18\x02 \x01(\tR\x04tool\x12;\n" +
 	"\bdecision\x18\x03 \x01(\x0e2\x1f.ax.v1alpha1.PermissionDecisionR\bdecision\x12\x18\n" +
-	"\amessage\x18\x04 \x01(\tR\amessage\"Q\n" +
+	"\amessage\x18\x04 \x01(\tR\amessage\"p\n" +
+	"\n" +
+	"UsageEvent\x12\x19\n" +
+	"\binput_id\x18\x01 \x01(\tR\ainputId\x12(\n" +
+	"\x05usage\x18\x02 \x01(\v2\x12.ax.v1alpha1.UsageR\x05usage\x12\x1d\n" +
+	"\n" +
+	"tool_calls\x18\x03 \x01(\x03R\ttoolCalls\"\xa0\x01\n" +
 	"\x14CreateSessionRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x02 \x01(\tR\tsessionId\"\xbd\x01\n" +
+	"session_id\x18\x02 \x01(\tR\tsessionId\x12\x1b\n" +
+	"\ttask_name\x18\x03 \x01(\tR\btaskName\x120\n" +
+	"\abudgets\x18\x04 \x03(\v2\x16.ax.v1alpha1.BudgetRefR\abudgets\"\xbd\x01\n" +
 	"\vSendRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x1d\n" +
 	"\n" +
@@ -1887,7 +2019,7 @@ func file_pkg_apis_v1alpha1_agent_service_proto_rawDescGZIP() []byte {
 }
 
 var file_pkg_apis_v1alpha1_agent_service_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_pkg_apis_v1alpha1_agent_service_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
+var file_pkg_apis_v1alpha1_agent_service_proto_msgTypes = make([]protoimpl.MessageInfo, 23)
 var file_pkg_apis_v1alpha1_agent_service_proto_goTypes = []any{
 	(SessionState)(0),               // 0: ax.v1alpha1.SessionState
 	(PermissionMode)(0),             // 1: ax.v1alpha1.PermissionMode
@@ -1905,27 +2037,29 @@ var file_pkg_apis_v1alpha1_agent_service_proto_goTypes = []any{
 	(*ErrorEvent)(nil),              // 13: ax.v1alpha1.ErrorEvent
 	(*PermissionRequestEvent)(nil),  // 14: ax.v1alpha1.PermissionRequestEvent
 	(*PermissionResponseEvent)(nil), // 15: ax.v1alpha1.PermissionResponseEvent
-	(*CreateSessionRequest)(nil),    // 16: ax.v1alpha1.CreateSessionRequest
-	(*SendRequest)(nil),             // 17: ax.v1alpha1.SendRequest
-	(*GetSessionRequest)(nil),       // 18: ax.v1alpha1.GetSessionRequest
-	(*StreamEventsRequest)(nil),     // 19: ax.v1alpha1.StreamEventsRequest
-	(*CancelRequest)(nil),           // 20: ax.v1alpha1.CancelRequest
-	(*AnswerPermissionRequest)(nil), // 21: ax.v1alpha1.AnswerPermissionRequest
-	(*CompactSessionRequest)(nil),   // 22: ax.v1alpha1.CompactSessionRequest
-	(*CompactionResponse)(nil),      // 23: ax.v1alpha1.CompactionResponse
-	(*DeleteSessionRequest)(nil),    // 24: ax.v1alpha1.DeleteSessionRequest
-	(*timestamppb.Timestamp)(nil),   // 25: google.protobuf.Timestamp
-	(*structpb.Struct)(nil),         // 26: google.protobuf.Struct
-	(*emptypb.Empty)(nil),           // 27: google.protobuf.Empty
+	(*UsageEvent)(nil),              // 16: ax.v1alpha1.UsageEvent
+	(*CreateSessionRequest)(nil),    // 17: ax.v1alpha1.CreateSessionRequest
+	(*SendRequest)(nil),             // 18: ax.v1alpha1.SendRequest
+	(*GetSessionRequest)(nil),       // 19: ax.v1alpha1.GetSessionRequest
+	(*StreamEventsRequest)(nil),     // 20: ax.v1alpha1.StreamEventsRequest
+	(*CancelRequest)(nil),           // 21: ax.v1alpha1.CancelRequest
+	(*AnswerPermissionRequest)(nil), // 22: ax.v1alpha1.AnswerPermissionRequest
+	(*CompactSessionRequest)(nil),   // 23: ax.v1alpha1.CompactSessionRequest
+	(*CompactionResponse)(nil),      // 24: ax.v1alpha1.CompactionResponse
+	(*DeleteSessionRequest)(nil),    // 25: ax.v1alpha1.DeleteSessionRequest
+	(*timestamppb.Timestamp)(nil),   // 26: google.protobuf.Timestamp
+	(*structpb.Struct)(nil),         // 27: google.protobuf.Struct
+	(*BudgetRef)(nil),               // 28: ax.v1alpha1.BudgetRef
+	(*emptypb.Empty)(nil),           // 29: google.protobuf.Empty
 }
 var file_pkg_apis_v1alpha1_agent_service_proto_depIdxs = []int32{
 	0,  // 0: ax.v1alpha1.Session.state:type_name -> ax.v1alpha1.SessionState
 	5,  // 1: ax.v1alpha1.Session.pending_permissions:type_name -> ax.v1alpha1.PermissionRequest
-	25, // 2: ax.v1alpha1.Session.create_time:type_name -> google.protobuf.Timestamp
-	25, // 3: ax.v1alpha1.Session.update_time:type_name -> google.protobuf.Timestamp
-	26, // 4: ax.v1alpha1.PermissionRequest.input:type_name -> google.protobuf.Struct
-	25, // 5: ax.v1alpha1.PermissionRequest.create_time:type_name -> google.protobuf.Timestamp
-	25, // 6: ax.v1alpha1.Event.time:type_name -> google.protobuf.Timestamp
+	26, // 2: ax.v1alpha1.Session.create_time:type_name -> google.protobuf.Timestamp
+	26, // 3: ax.v1alpha1.Session.update_time:type_name -> google.protobuf.Timestamp
+	27, // 4: ax.v1alpha1.PermissionRequest.input:type_name -> google.protobuf.Struct
+	26, // 5: ax.v1alpha1.PermissionRequest.create_time:type_name -> google.protobuf.Timestamp
+	26, // 6: ax.v1alpha1.Event.time:type_name -> google.protobuf.Timestamp
 	7,  // 7: ax.v1alpha1.Event.state:type_name -> ax.v1alpha1.SessionStateEvent
 	8,  // 8: ax.v1alpha1.Event.input:type_name -> ax.v1alpha1.InputEvent
 	9,  // 9: ax.v1alpha1.Event.output:type_name -> ax.v1alpha1.OutputEvent
@@ -1935,38 +2069,41 @@ var file_pkg_apis_v1alpha1_agent_service_proto_depIdxs = []int32{
 	13, // 13: ax.v1alpha1.Event.error:type_name -> ax.v1alpha1.ErrorEvent
 	14, // 14: ax.v1alpha1.Event.permission_request:type_name -> ax.v1alpha1.PermissionRequestEvent
 	15, // 15: ax.v1alpha1.Event.permission_response:type_name -> ax.v1alpha1.PermissionResponseEvent
-	0,  // 16: ax.v1alpha1.SessionStateEvent.state:type_name -> ax.v1alpha1.SessionState
-	4,  // 17: ax.v1alpha1.SessionStateEvent.usage:type_name -> ax.v1alpha1.Usage
-	5,  // 18: ax.v1alpha1.PermissionRequestEvent.request:type_name -> ax.v1alpha1.PermissionRequest
-	2,  // 19: ax.v1alpha1.PermissionResponseEvent.decision:type_name -> ax.v1alpha1.PermissionDecision
-	8,  // 20: ax.v1alpha1.SendRequest.input:type_name -> ax.v1alpha1.InputEvent
-	1,  // 21: ax.v1alpha1.SendRequest.permission_mode:type_name -> ax.v1alpha1.PermissionMode
-	2,  // 22: ax.v1alpha1.AnswerPermissionRequest.decision:type_name -> ax.v1alpha1.PermissionDecision
-	0,  // 23: ax.v1alpha1.CompactionResponse.state:type_name -> ax.v1alpha1.SessionState
-	4,  // 24: ax.v1alpha1.CompactionResponse.usage:type_name -> ax.v1alpha1.Usage
-	25, // 25: ax.v1alpha1.CompactionResponse.start_time:type_name -> google.protobuf.Timestamp
-	25, // 26: ax.v1alpha1.CompactionResponse.finish_time:type_name -> google.protobuf.Timestamp
-	16, // 27: ax.v1alpha1.AgentService.CreateSession:input_type -> ax.v1alpha1.CreateSessionRequest
-	17, // 28: ax.v1alpha1.AgentService.Send:input_type -> ax.v1alpha1.SendRequest
-	18, // 29: ax.v1alpha1.AgentService.GetSession:input_type -> ax.v1alpha1.GetSessionRequest
-	19, // 30: ax.v1alpha1.AgentService.StreamEvents:input_type -> ax.v1alpha1.StreamEventsRequest
-	20, // 31: ax.v1alpha1.AgentService.Cancel:input_type -> ax.v1alpha1.CancelRequest
-	21, // 32: ax.v1alpha1.AgentService.AnswerPermission:input_type -> ax.v1alpha1.AnswerPermissionRequest
-	22, // 33: ax.v1alpha1.AgentService.CompactSession:input_type -> ax.v1alpha1.CompactSessionRequest
-	24, // 34: ax.v1alpha1.AgentService.DeleteSession:input_type -> ax.v1alpha1.DeleteSessionRequest
-	3,  // 35: ax.v1alpha1.AgentService.CreateSession:output_type -> ax.v1alpha1.Session
-	3,  // 36: ax.v1alpha1.AgentService.Send:output_type -> ax.v1alpha1.Session
-	3,  // 37: ax.v1alpha1.AgentService.GetSession:output_type -> ax.v1alpha1.Session
-	6,  // 38: ax.v1alpha1.AgentService.StreamEvents:output_type -> ax.v1alpha1.Event
-	27, // 39: ax.v1alpha1.AgentService.Cancel:output_type -> google.protobuf.Empty
-	27, // 40: ax.v1alpha1.AgentService.AnswerPermission:output_type -> google.protobuf.Empty
-	23, // 41: ax.v1alpha1.AgentService.CompactSession:output_type -> ax.v1alpha1.CompactionResponse
-	27, // 42: ax.v1alpha1.AgentService.DeleteSession:output_type -> google.protobuf.Empty
-	35, // [35:43] is the sub-list for method output_type
-	27, // [27:35] is the sub-list for method input_type
-	27, // [27:27] is the sub-list for extension type_name
-	27, // [27:27] is the sub-list for extension extendee
-	0,  // [0:27] is the sub-list for field type_name
+	16, // 16: ax.v1alpha1.Event.usage:type_name -> ax.v1alpha1.UsageEvent
+	0,  // 17: ax.v1alpha1.SessionStateEvent.state:type_name -> ax.v1alpha1.SessionState
+	4,  // 18: ax.v1alpha1.SessionStateEvent.usage:type_name -> ax.v1alpha1.Usage
+	5,  // 19: ax.v1alpha1.PermissionRequestEvent.request:type_name -> ax.v1alpha1.PermissionRequest
+	2,  // 20: ax.v1alpha1.PermissionResponseEvent.decision:type_name -> ax.v1alpha1.PermissionDecision
+	4,  // 21: ax.v1alpha1.UsageEvent.usage:type_name -> ax.v1alpha1.Usage
+	28, // 22: ax.v1alpha1.CreateSessionRequest.budgets:type_name -> ax.v1alpha1.BudgetRef
+	8,  // 23: ax.v1alpha1.SendRequest.input:type_name -> ax.v1alpha1.InputEvent
+	1,  // 24: ax.v1alpha1.SendRequest.permission_mode:type_name -> ax.v1alpha1.PermissionMode
+	2,  // 25: ax.v1alpha1.AnswerPermissionRequest.decision:type_name -> ax.v1alpha1.PermissionDecision
+	0,  // 26: ax.v1alpha1.CompactionResponse.state:type_name -> ax.v1alpha1.SessionState
+	4,  // 27: ax.v1alpha1.CompactionResponse.usage:type_name -> ax.v1alpha1.Usage
+	26, // 28: ax.v1alpha1.CompactionResponse.start_time:type_name -> google.protobuf.Timestamp
+	26, // 29: ax.v1alpha1.CompactionResponse.finish_time:type_name -> google.protobuf.Timestamp
+	17, // 30: ax.v1alpha1.AgentService.CreateSession:input_type -> ax.v1alpha1.CreateSessionRequest
+	18, // 31: ax.v1alpha1.AgentService.Send:input_type -> ax.v1alpha1.SendRequest
+	19, // 32: ax.v1alpha1.AgentService.GetSession:input_type -> ax.v1alpha1.GetSessionRequest
+	20, // 33: ax.v1alpha1.AgentService.StreamEvents:input_type -> ax.v1alpha1.StreamEventsRequest
+	21, // 34: ax.v1alpha1.AgentService.Cancel:input_type -> ax.v1alpha1.CancelRequest
+	22, // 35: ax.v1alpha1.AgentService.AnswerPermission:input_type -> ax.v1alpha1.AnswerPermissionRequest
+	23, // 36: ax.v1alpha1.AgentService.CompactSession:input_type -> ax.v1alpha1.CompactSessionRequest
+	25, // 37: ax.v1alpha1.AgentService.DeleteSession:input_type -> ax.v1alpha1.DeleteSessionRequest
+	3,  // 38: ax.v1alpha1.AgentService.CreateSession:output_type -> ax.v1alpha1.Session
+	3,  // 39: ax.v1alpha1.AgentService.Send:output_type -> ax.v1alpha1.Session
+	3,  // 40: ax.v1alpha1.AgentService.GetSession:output_type -> ax.v1alpha1.Session
+	6,  // 41: ax.v1alpha1.AgentService.StreamEvents:output_type -> ax.v1alpha1.Event
+	29, // 42: ax.v1alpha1.AgentService.Cancel:output_type -> google.protobuf.Empty
+	29, // 43: ax.v1alpha1.AgentService.AnswerPermission:output_type -> google.protobuf.Empty
+	24, // 44: ax.v1alpha1.AgentService.CompactSession:output_type -> ax.v1alpha1.CompactionResponse
+	29, // 45: ax.v1alpha1.AgentService.DeleteSession:output_type -> google.protobuf.Empty
+	38, // [38:46] is the sub-list for method output_type
+	30, // [30:38] is the sub-list for method input_type
+	30, // [30:30] is the sub-list for extension type_name
+	30, // [30:30] is the sub-list for extension extendee
+	0,  // [0:30] is the sub-list for field type_name
 }
 
 func init() { file_pkg_apis_v1alpha1_agent_service_proto_init() }
@@ -1974,6 +2111,7 @@ func file_pkg_apis_v1alpha1_agent_service_proto_init() {
 	if File_pkg_apis_v1alpha1_agent_service_proto != nil {
 		return
 	}
+	file_pkg_apis_v1alpha1_budget_proto_init()
 	file_pkg_apis_v1alpha1_agent_service_proto_msgTypes[3].OneofWrappers = []any{
 		(*Event_State)(nil),
 		(*Event_Input)(nil),
@@ -1984,6 +2122,7 @@ func file_pkg_apis_v1alpha1_agent_service_proto_init() {
 		(*Event_Error)(nil),
 		(*Event_PermissionRequest)(nil),
 		(*Event_PermissionResponse)(nil),
+		(*Event_Usage)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -1991,7 +2130,7 @@ func file_pkg_apis_v1alpha1_agent_service_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_pkg_apis_v1alpha1_agent_service_proto_rawDesc), len(file_pkg_apis_v1alpha1_agent_service_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   22,
+			NumMessages:   23,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

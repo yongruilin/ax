@@ -76,6 +76,28 @@ func TestValidateAgentServiceRequests(t *testing.T) {
 			errs: apivalidation.Validate_DeleteSessionRequest(ctx, op, nil, &v1alpha1.DeleteSessionRequest{}, nil),
 			want: field.ErrorList{field.Required(field.NewPath("session_id"), "")},
 		},
+		{
+			name: "create with nothing set",
+			errs: apivalidation.ValidateCreateSessionRequest(ctx, &v1alpha1.CreateSessionRequest{}),
+		},
+		{
+			name: "create in a task",
+			errs: apivalidation.ValidateCreateSessionRequest(ctx, &v1alpha1.CreateSessionRequest{TaskName: "agent-1"}),
+		},
+		{
+			name: "create with budgets",
+			errs: apivalidation.ValidateCreateSessionRequest(ctx, &v1alpha1.CreateSessionRequest{Budgets: []*v1alpha1.BudgetRef{{Name: "team"}}}),
+		},
+		{
+			name: "create in a task with budgets",
+			errs: apivalidation.ValidateCreateSessionRequest(ctx, &v1alpha1.CreateSessionRequest{TaskName: "agent-1", Budgets: []*v1alpha1.BudgetRef{{Name: "team"}}}),
+			want: field.ErrorList{field.Forbidden(field.NewPath("budgets"), "")},
+		},
+		{
+			name: "create with a budget without a name",
+			errs: apivalidation.ValidateCreateSessionRequest(ctx, &v1alpha1.CreateSessionRequest{Budgets: []*v1alpha1.BudgetRef{{}}}),
+			want: field.ErrorList{field.Required(field.NewPath("budgets").Index(0).Child("name"), "")},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

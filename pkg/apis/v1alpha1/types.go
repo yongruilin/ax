@@ -33,6 +33,7 @@ const (
 	KindWorkspace = "Workspace"
 	KindModel     = "Model"
 	KindGateway   = "Gateway"
+	KindBudget    = "Budget"
 
 	DefaultAtespace        = "default"
 	DefaultSystemNamespace = "ax-system"
@@ -46,6 +47,14 @@ const (
 	// ConditionWorkspaceReady reports whether the workspace inside the actor has
 	// finished setting up.
 	ConditionWorkspaceReady = "WorkspaceReady"
+	// ConditionBudgetSatisfied reports, on a task that binds budgets, whether
+	// all of them are within their limits. It is False when one is exhausted,
+	// which is why the task was suspended and cannot be resumed.
+	ConditionBudgetSatisfied = "BudgetSatisfied"
+	// ConditionMeteringActive reports, on a task that binds budgets, whether
+	// something measures the task's usage. When it is False the usage stays
+	// zero and the budgets never stop the task.
+	ConditionMeteringActive = "MeteringActive"
 )
 
 // TODO(jbd): ReasonAtespaceCreationFailed, ReasonActorNotFound,
@@ -84,6 +93,19 @@ const (
 	ReasonSetupComplete = "SetupComplete"
 	// ReasonInitializing: WorkspaceReady is False; setup is still running.
 	ReasonInitializing = "Initializing"
+
+	// ReasonWithinLimits: BudgetSatisfied is True; every bound Budget is
+	// within its limits.
+	ReasonWithinLimits = "WithinLimits"
+	// ReasonBudgetExhausted: BudgetSatisfied is False; a bound Budget has
+	// reached a limit.
+	ReasonBudgetExhausted = "BudgetExhausted"
+	// ReasonAgentService: MeteringActive is True; the task's agent reports
+	// its usage in the events of an AgentService session.
+	ReasonAgentService = "AgentService"
+	// ReasonUnmeteredTask: MeteringActive is False; no AgentService session
+	// runs in the task, so nothing reports its usage.
+	ReasonUnmeteredTask = "UnmeteredTask"
 )
 
 // Workspace lifecycle phases, condition types, and condition reasons reported
@@ -114,6 +136,15 @@ const (
 	WorkspaceReasonSnapshotTagFailed = "SnapshotTagFailed"
 )
 
+// Well-known budget unit keys of Budget resources.
+const (
+	// BudgetUnitTokens is the built-in cumulative inclusive token unit
+	// (input + output tokens under OTel GenAI semantics).
+	BudgetUnitTokens = "tokens"
+	// BudgetUnitToolCalls is the built-in cumulative LLM tool_use call count.
+	BudgetUnitToolCalls = "tool_calls"
+)
+
 // FormatTaskState returns a human-readable state label for CLI display. A task
 // with metadata.delete_time set is reported as "Terminating".
 func FormatTaskState(task *Task) string {
@@ -138,6 +169,82 @@ func FormatTaskState(task *Task) string {
 	default:
 		return ReasonUnknown
 	}
+}
+
+// FormatBudgetState returns a human-readable state label for CLI display.
+func FormatBudgetState(b *Budget) string {
+	switch b.GetStatus().GetState() {
+	case BudgetState_BUDGET_STATE_ACTIVE:
+		return "Active"
+	case BudgetState_BUDGET_STATE_EXHAUSTED:
+		return "Exhausted"
+	default:
+		return ReasonUnknown
+	}
+}
+
+// IsWellKnownBudgetUnit reports whether key is one of AX's built-in
+// unqualified budget units ("tokens" or "tool_calls").
+func IsWellKnownBudgetUnit(key string) bool {
+	return key == BudgetUnitTokens || key == BudgetUnitToolCalls
+}
+
+// IsValidBudgetUnitKey reports whether key is a valid Budget.spec.limits key:
+// either a well-known unqualified unit ("tokens", "tool_calls") or a
+// domain-prefixed custom key of the form "<domain>/<name>" (e.g.
+// "example.com/inference_cost_micros"), where <domain> is a lowercase DNS
+// subdomain containing at least one dot (<= 253 chars) and <name> is 1..63
+// lowercase alphanumeric characters with internal '.', '_', or '-'.
+func IsValidBudgetUnitKey(key string) bool {
+	if IsWellKnownBudgetUnit(key) {
+		return true
+	}
+	domain, name, ok := strings.Cut(key, "/")
+	if !ok || strings.Contains(name, "/") {
+		return false
+	}
+	return isValidBudgetUnitDomain(domain) && isValidBudgetUnitName(name)
+}
+
+func isValidBudgetUnitDomain(domain string) bool {
+	if len(domain) == 0 || len(domain) > 253 || !strings.Contains(domain, ".") {
+		return false
+	}
+	for label := range strings.SplitSeq(domain, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if !isLowerAlnum(label[0]) || !isLowerAlnum(label[len(label)-1]) {
+			return false
+		}
+		for i := 1; i < len(label)-1; i++ {
+			c := label[i]
+			if !isLowerAlnum(c) && c != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isValidBudgetUnitName(name string) bool {
+	if len(name) == 0 || len(name) > 63 {
+		return false
+	}
+	if !isLowerAlnum(name[0]) || !isLowerAlnum(name[len(name)-1]) {
+		return false
+	}
+	for i := 1; i < len(name)-1; i++ {
+		c := name[i]
+		if !isLowerAlnum(c) && c != '_' && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func isLowerAlnum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
 }
 
 // YAML encoding.
@@ -177,10 +284,10 @@ func unmarshalYAML(value *yaml.Node, m proto.Message, normalize normalizer) erro
 	return unmarshalYAMLWith(value, m, normalize, protoUnmarshal)
 }
 
-// UnmarshalYAMLLenient decodes a Task, Workspace or Model like their
-// UnmarshalYAML methods but ignores fields it doesn't know. Runners use it for
-// the specs the control plane passes them, so a runner image keeps working
-// when a newer control plane adds fields it doesn't use.
+// UnmarshalYAMLLenient decodes a Task, Workspace, Model, Gateway or Budget like
+// their UnmarshalYAML methods but ignores fields it doesn't know. Runners use
+// it for the specs the control plane passes them, so a runner image keeps
+// working when a newer control plane adds fields it doesn't use.
 func UnmarshalYAMLLenient(value *yaml.Node, m proto.Message) error {
 	var normalize normalizer
 	switch m.(type) {
@@ -188,6 +295,8 @@ func UnmarshalYAMLLenient(value *yaml.Node, m proto.Message) error {
 		normalize = normalizeWorkspace
 	case *Model:
 		normalize = normalizeModel
+	case *Budget:
+		// No legacy normalization needed.
 	}
 	return unmarshalYAMLWith(value, m, normalize, protoUnmarshalLenient)
 }
@@ -324,6 +433,9 @@ func (m *Model) UnmarshalYAML(n *yaml.Node) error { return unmarshalYAML(n, m, n
 
 func (g *Gateway) MarshalYAML() (any, error)        { return marshalYAML(g) }
 func (g *Gateway) UnmarshalYAML(n *yaml.Node) error { return unmarshalYAML(n, g, nil) }
+
+func (b *Budget) MarshalYAML() (any, error)        { return marshalYAML(b) }
+func (b *Budget) UnmarshalYAML(n *yaml.Node) error { return unmarshalYAML(n, b, nil) }
 
 // Workspace binding.
 //

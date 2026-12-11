@@ -56,6 +56,10 @@ func fullTask() *v1alpha1.Task {
 			Goal:      &v1alpha1.Goal{Text: "Run verification suite"},
 			Gateway:   &v1alpha1.GatewayRef{Name: "gw"},
 			SessionId: "sess-123",
+			Budgets: []*v1alpha1.BudgetRef{
+				{Name: "fix-42-budget"},
+				{Name: "team-pool"},
+			},
 		},
 		Status: &v1alpha1.TaskStatus{
 			Actor:    "actor-1",
@@ -102,6 +106,7 @@ func TestTask_YAMLFieldNames(t *testing.T) {
 		"updateTime: 2026-09-19T12:01:00Z",
 		"deleteTime: 2026-09-19T12:10:00Z",
 		"sessionId: sess-123",
+		"budgets:",
 		"state: TASK_STATE_RUNNING",
 		"actorUid: actor-uid-1",
 		"ateTemplate:",
@@ -736,5 +741,236 @@ spec:
 	}
 	if !proto.Equal(&gw, &again) {
 		t.Errorf("gateway round trip changed:\n%s", out)
+	}
+}
+
+func TestTask_Budgets_YAML(t *testing.T) {
+	taskYAML := `
+apiVersion: ax.io/v1alpha1
+kind: Task
+metadata:
+  name: metered-task
+spec:
+  budgets:
+    - name: fix-42-budget
+    - name: team-pool
+`
+	var task v1alpha1.Task
+	if err := yaml.Unmarshal([]byte(taskYAML), &task); err != nil {
+		t.Fatalf("unmarshaling task: %v", err)
+	}
+	got := task.GetSpec().GetBudgets()
+	if len(got) != 2 || got[0].GetName() != "fix-42-budget" || got[1].GetName() != "team-pool" {
+		t.Fatalf("unexpected budgets: %+v", got)
+	}
+	out, err := yaml.Marshal(&task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back v1alpha1.Task
+	if err := yaml.Unmarshal(out, &back); err != nil {
+		t.Fatalf("round trip: %v\n%s", err, out)
+	}
+	if !proto.Equal(&task, &back) {
+		t.Errorf("round trip changed the task:\n%s", out)
+	}
+}
+
+func TestBudget_RoundTrip(t *testing.T) {
+	want := &v1alpha1.Budget{
+		ApiVersion: v1alpha1.APIVersion,
+		Kind:       v1alpha1.KindBudget,
+		Metadata: &v1alpha1.ObjectMeta{
+			Name:       "fix-issue-42-budget",
+			Atespace:   "default",
+			CreateTime: timestamppb.New(time.Date(2026, 9, 19, 12, 0, 0, 0, time.UTC)),
+			UpdateTime: timestamppb.New(time.Date(2026, 9, 19, 12, 5, 0, 0, time.UTC)),
+			Uid:        "550e8400-e29b-41d4-a716-446655440001",
+			Labels:     map[string]string{"team": "platform"},
+		},
+		Spec: &v1alpha1.BudgetSpec{
+			Limits: map[string]int64{
+				v1alpha1.BudgetUnitTokens:           1000000,
+				v1alpha1.BudgetUnitToolCalls:        0,
+				"example.com/inference_cost_micros": 5000000,
+			},
+		},
+		Status: &v1alpha1.BudgetStatus{
+			State:   v1alpha1.BudgetState_BUDGET_STATE_ACTIVE,
+			Message: "within limits",
+			Usage: map[string]int64{
+				v1alpha1.BudgetUnitTokens:    320000,
+				v1alpha1.BudgetUnitToolCalls: 42,
+			},
+			Conditions: []*v1alpha1.Condition{{
+				Type:       "MeteringHealthy",
+				Status:     "True",
+				UpdateTime: timestamppb.New(time.Date(2026, 9, 19, 12, 5, 0, 0, time.UTC)),
+			}},
+		},
+	}
+
+	out, err := yaml.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(out)
+
+	// Top-level keys follow proto order.
+	order := []string{"apiVersion:", "kind:", "metadata:", "spec:", "status:"}
+	last := -1
+	for _, key := range order {
+		idx := strings.Index(s, "\n"+key)
+		if key == "apiVersion:" {
+			idx = strings.Index(s, key)
+		}
+		if idx < 0 || idx < last {
+			t.Errorf("expected %s in proto order, got:\n%s", key, s)
+		}
+		last = idx
+	}
+	if !strings.Contains(s, "state: BUDGET_STATE_ACTIVE") {
+		t.Errorf("expected BUDGET_STATE_ACTIVE in yaml:\n%s", s)
+	}
+
+	var got v1alpha1.Budget
+	if err := yaml.Unmarshal(out, &got); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, out)
+	}
+	if !proto.Equal(want, &got) {
+		t.Errorf("budget round trip changed:\n%s", out)
+	}
+	if v, ok := got.GetSpec().GetLimits()[v1alpha1.BudgetUnitToolCalls]; !ok || v != 0 {
+		t.Errorf("expected zero-value limit entry to survive round trip, got ok=%v v=%d", ok, v)
+	}
+}
+
+func TestBudget_UnmarshalYAML_IntegerLimits(t *testing.T) {
+	budgetYAML := `
+apiVersion: ax.io/v1alpha1
+kind: Budget
+metadata:
+  name: fix-issue-42-budget
+  atespace: default
+spec:
+  limits:
+    tokens: 1000000
+    tool_calls: 200
+    example.com/inference_cost_micros: 5000000
+status:
+  state: BUDGET_STATE_EXHAUSTED
+  usage:
+    tokens: 1000000
+    tool_calls: 42
+  conditions:
+    - type: MeteringHealthy
+      status: "False"
+      reason: AggregatorUnreachable
+`
+	var b v1alpha1.Budget
+	if err := yaml.Unmarshal([]byte(budgetYAML), &b); err != nil {
+		t.Fatalf("unmarshaling budget: %v", err)
+	}
+	limits := b.GetSpec().GetLimits()
+	if limits[v1alpha1.BudgetUnitTokens] != 1000000 || limits[v1alpha1.BudgetUnitToolCalls] != 200 || limits["example.com/inference_cost_micros"] != 5000000 {
+		t.Fatalf("unexpected limits: %v", limits)
+	}
+	if b.GetStatus().GetState() != v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED {
+		t.Fatalf("state = %v, want BUDGET_STATE_EXHAUSTED", b.GetStatus().GetState())
+	}
+	if conds := b.GetStatus().GetConditions(); len(conds) != 1 || conds[0].GetReason() != "AggregatorUnreachable" {
+		t.Fatalf("unexpected conditions: %+v", conds)
+	}
+
+	// Strict decoding rejects unknown fields.
+	var bad v1alpha1.Budget
+	if err := yaml.Unmarshal([]byte("kind: Budget\nspec:\n  limit:\n    tokens: 10\n"), &bad); err == nil || !strings.Contains(err.Error(), "limit") {
+		t.Errorf("expected unknown field error for spec.limit, got %v", err)
+	}
+}
+
+func TestUnmarshalYAMLLenient_Budget(t *testing.T) {
+	doc := "kind: Budget\nmetadata:\n  name: b1\nspec:\n  limits:\n    tokens: 500\n  fieldFromTheFuture: true\n"
+	var node yaml.Node
+	if err := yaml.Unmarshal([]byte(doc), &node); err != nil {
+		t.Fatal(err)
+	}
+	var strict v1alpha1.Budget
+	if err := node.Decode(&strict); err == nil {
+		t.Fatal("strict decoding should reject unknown field")
+	}
+	var lenient v1alpha1.Budget
+	if err := v1alpha1.UnmarshalYAMLLenient(&node, &lenient); err != nil {
+		t.Fatalf("lenient decoding failed: %v", err)
+	}
+	if lenient.GetMetadata().GetName() != "b1" || lenient.GetSpec().GetLimits()[v1alpha1.BudgetUnitTokens] != 500 {
+		t.Errorf("unexpected lenient budget: %+v", &lenient)
+	}
+}
+
+func TestFormatBudgetState(t *testing.T) {
+	tests := []struct {
+		name   string
+		budget *v1alpha1.Budget
+		want   string
+	}{
+		{name: "nil", budget: nil, want: "Unknown"},
+		{name: "nil status", budget: &v1alpha1.Budget{}, want: "Unknown"},
+		{name: "unspecified", budget: &v1alpha1.Budget{Status: &v1alpha1.BudgetStatus{State: v1alpha1.BudgetState_BUDGET_STATE_UNSPECIFIED}}, want: "Unknown"},
+		{name: "active", budget: &v1alpha1.Budget{Status: &v1alpha1.BudgetStatus{State: v1alpha1.BudgetState_BUDGET_STATE_ACTIVE}}, want: "Active"},
+		{name: "exhausted", budget: &v1alpha1.Budget{Status: &v1alpha1.BudgetStatus{State: v1alpha1.BudgetState_BUDGET_STATE_EXHAUSTED}}, want: "Exhausted"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := v1alpha1.FormatBudgetState(tt.budget); got != tt.want {
+				t.Errorf("FormatBudgetState() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBudgetUnitKeyValidation(t *testing.T) {
+	for _, tc := range []struct {
+		key           string
+		wantWellKnown bool
+		wantValid     bool
+	}{
+		{key: "tokens", wantWellKnown: true, wantValid: true},
+		{key: "tool_calls", wantWellKnown: true, wantValid: true},
+		{key: "example.com/inference_cost_micros", wantWellKnown: false, wantValid: true},
+		{key: "sub-1.example.co.uk/cost-usd", wantWellKnown: false, wantValid: true},
+		{key: "a.b/x", wantWellKnown: false, wantValid: true},
+		{key: "acme.io/v1.cost_2", wantWellKnown: false, wantValid: true},
+		{key: "example.com/" + strings.Repeat("a", 63), wantWellKnown: false, wantValid: true},
+		{key: "", wantWellKnown: false, wantValid: false},
+		{key: "active_seconds", wantWellKnown: false, wantValid: false},
+		{key: "TOKENS", wantWellKnown: false, wantValid: false},
+		{key: "nodot/unit", wantWellKnown: false, wantValid: false},
+		{key: "/unit", wantWellKnown: false, wantValid: false},
+		{key: "example.com/", wantWellKnown: false, wantValid: false},
+		{key: "example.com/a/b", wantWellKnown: false, wantValid: false},
+		{key: "Example.com/unit", wantWellKnown: false, wantValid: false},
+		{key: "example.com/Cost", wantWellKnown: false, wantValid: false},
+		{key: "-bad.com/unit", wantWellKnown: false, wantValid: false},
+		{key: "bad-.com/unit", wantWellKnown: false, wantValid: false},
+		{key: ".example.com/unit", wantWellKnown: false, wantValid: false},
+		{key: "example.com./unit", wantWellKnown: false, wantValid: false},
+		{key: "a..b/unit", wantWellKnown: false, wantValid: false},
+		{key: "bad_domain.com/unit", wantWellKnown: false, wantValid: false},
+		{key: "example.com/_bad", wantWellKnown: false, wantValid: false},
+		{key: "example.com/bad_", wantWellKnown: false, wantValid: false},
+		{key: "example.com/-bad", wantWellKnown: false, wantValid: false},
+		{key: "example.com/.bad", wantWellKnown: false, wantValid: false},
+		{key: "example.com/bad unit", wantWellKnown: false, wantValid: false},
+		{key: "example.com/" + strings.Repeat("a", 64), wantWellKnown: false, wantValid: false},
+		{key: strings.Repeat("a", 64) + ".com/unit", wantWellKnown: false, wantValid: false},
+		{key: strings.Repeat("a.", 127) + "com/unit", wantWellKnown: false, wantValid: false},
+	} {
+		if got := v1alpha1.IsWellKnownBudgetUnit(tc.key); got != tc.wantWellKnown {
+			t.Errorf("IsWellKnownBudgetUnit(%q) = %v, want %v", tc.key, got, tc.wantWellKnown)
+		}
+		if got := v1alpha1.IsValidBudgetUnitKey(tc.key); got != tc.wantValid {
+			t.Errorf("IsValidBudgetUnitKey(%q) = %v, want %v", tc.key, got, tc.wantValid)
+		}
 	}
 }

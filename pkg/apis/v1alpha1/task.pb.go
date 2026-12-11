@@ -239,7 +239,14 @@ type TaskSpec struct {
 	Gateway *GatewayRef `protobuf:"bytes,8,opt,name=gateway,proto3" json:"gateway,omitempty"`
 	// Logical multi-turn session / conversation thread ID. Defaults to
 	// metadata.uid on CreateTask if unset.
-	SessionId     string `protobuf:"bytes,9,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	SessionId string `protobuf:"bytes,9,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// budgets binds the Task to up to 8 distinct Budgets in the same atespace.
+	// References are immutable once the Task is created.
+	//
+	// +k8s:optional
+	// +k8s:maxItems=8
+	// +k8s:customValidation # distinct budget names
+	Budgets       []*BudgetRef `protobuf:"bytes,10,rep,name=budgets,proto3" json:"budgets,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -335,6 +342,13 @@ func (x *TaskSpec) GetSessionId() string {
 		return x.SessionId
 	}
 	return ""
+}
+
+func (x *TaskSpec) GetBudgets() []*BudgetRef {
+	if x != nil {
+		return x.Budgets
+	}
+	return nil
 }
 
 type EnvVar struct {
@@ -587,7 +601,12 @@ type ListTasksRequest struct {
 	PageSize int32 `protobuf:"varint,2,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`
 	// Page token from a previous ListTasks response. Leave empty for the first
 	// page.
-	PageToken     string `protobuf:"bytes,3,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
+	PageToken string `protobuf:"bytes,3,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
+	// List only the tasks that bind the Budget of this name.
+	//
+	// +k8s:optional
+	// +k8s:format=k8s-short-name
+	Budget        string `protobuf:"bytes,4,opt,name=budget,proto3" json:"budget,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -639,6 +658,13 @@ func (x *ListTasksRequest) GetPageSize() int32 {
 func (x *ListTasksRequest) GetPageToken() string {
 	if x != nil {
 		return x.PageToken
+	}
+	return ""
+}
+
+func (x *ListTasksRequest) GetBudget() string {
+	if x != nil {
+		return x.Budget
 	}
 	return ""
 }
@@ -902,14 +928,14 @@ var File_pkg_apis_v1alpha1_task_proto protoreflect.FileDescriptor
 
 const file_pkg_apis_v1alpha1_task_proto_rawDesc = "" +
 	"\n" +
-	"\x1cpkg/apis/v1alpha1/task.proto\x12\vax.v1alpha1\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1epkg/apis/v1alpha1/common.proto\x1a\x1fpkg/apis/v1alpha1/gateway.proto\x1a!pkg/apis/v1alpha1/workspace.proto\"\xcc\x01\n" +
+	"\x1cpkg/apis/v1alpha1/task.proto\x12\vax.v1alpha1\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1epkg/apis/v1alpha1/budget.proto\x1a\x1epkg/apis/v1alpha1/common.proto\x1a\x1fpkg/apis/v1alpha1/gateway.proto\x1a!pkg/apis/v1alpha1/workspace.proto\"\xcc\x01\n" +
 	"\x04Task\x12\x1f\n" +
 	"\vapi_version\x18\x01 \x01(\tR\n" +
 	"apiVersion\x12\x12\n" +
 	"\x04kind\x18\x02 \x01(\tR\x04kind\x123\n" +
 	"\bmetadata\x18\x03 \x01(\v2\x17.ax.v1alpha1.ObjectMetaR\bmetadata\x12)\n" +
 	"\x04spec\x18\x04 \x01(\v2\x15.ax.v1alpha1.TaskSpecR\x04spec\x12/\n" +
-	"\x06status\x18\x05 \x01(\v2\x17.ax.v1alpha1.TaskStatusR\x06status\"\xf6\x02\n" +
+	"\x06status\x18\x05 \x01(\v2\x17.ax.v1alpha1.TaskStatusR\x06status\"\xa8\x03\n" +
 	"\bTaskSpec\x12.\n" +
 	"\aprofile\x18\x01 \x01(\v2\x14.ax.v1alpha1.ProfileR\aprofile\x12\x1a\n" +
 	"\bcommands\x18\x02 \x03(\tR\bcommands\x12%\n" +
@@ -920,7 +946,9 @@ const file_pkg_apis_v1alpha1_task_proto_rawDesc = "" +
 	"\x04goal\x18\a \x01(\v2\x11.ax.v1alpha1.GoalR\x04goal\x121\n" +
 	"\agateway\x18\b \x01(\v2\x17.ax.v1alpha1.GatewayRefR\agateway\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\t \x01(\tR\tsessionId\"2\n" +
+	"session_id\x18\t \x01(\tR\tsessionId\x120\n" +
+	"\abudgets\x18\n" +
+	" \x03(\v2\x16.ax.v1alpha1.BudgetRefR\abudgets\"2\n" +
 	"\x06EnvVar\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value\"\x1a\n" +
@@ -938,12 +966,13 @@ const file_pkg_apis_v1alpha1_task_proto_rawDesc = "" +
 	"\rresolved_argv\x18\x06 \x03(\tR\fresolvedArgv\"@\n" +
 	"\x0eGetTaskRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name\"j\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\"\x82\x01\n" +
 	"\x10ListTasksRequest\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x1b\n" +
 	"\tpage_size\x18\x02 \x01(\x05R\bpageSize\x12\x1d\n" +
 	"\n" +
-	"page_token\x18\x03 \x01(\tR\tpageToken\"d\n" +
+	"page_token\x18\x03 \x01(\tR\tpageToken\x12\x16\n" +
+	"\x06budget\x18\x04 \x01(\tR\x06budget\"d\n" +
 	"\x11ListTasksResponse\x12'\n" +
 	"\x05tasks\x18\x01 \x03(\v2\x11.ax.v1alpha1.TaskR\x05tasks\x12&\n" +
 	"\x0fnext_page_token\x18\x02 \x01(\tR\rnextPageToken\":\n" +
@@ -1001,8 +1030,9 @@ var file_pkg_apis_v1alpha1_task_proto_goTypes = []any{
 	(*WorkspaceRef)(nil),       // 15: ax.v1alpha1.WorkspaceRef
 	(*structpb.Struct)(nil),    // 16: google.protobuf.Struct
 	(*GatewayRef)(nil),         // 17: ax.v1alpha1.GatewayRef
-	(*ObjectRef)(nil),          // 18: ax.v1alpha1.ObjectRef
-	(*Condition)(nil),          // 19: ax.v1alpha1.Condition
+	(*BudgetRef)(nil),          // 18: ax.v1alpha1.BudgetRef
+	(*ObjectRef)(nil),          // 19: ax.v1alpha1.ObjectRef
+	(*Condition)(nil),          // 20: ax.v1alpha1.Condition
 }
 var file_pkg_apis_v1alpha1_task_proto_depIdxs = []int32{
 	13, // 0: ax.v1alpha1.Task.metadata:type_name -> ax.v1alpha1.ObjectMeta
@@ -1014,16 +1044,17 @@ var file_pkg_apis_v1alpha1_task_proto_depIdxs = []int32{
 	16, // 6: ax.v1alpha1.TaskSpec.config:type_name -> google.protobuf.Struct
 	4,  // 7: ax.v1alpha1.TaskSpec.goal:type_name -> ax.v1alpha1.Goal
 	17, // 8: ax.v1alpha1.TaskSpec.gateway:type_name -> ax.v1alpha1.GatewayRef
-	18, // 9: ax.v1alpha1.TaskStatus.ate_template:type_name -> ax.v1alpha1.ObjectRef
-	19, // 10: ax.v1alpha1.TaskStatus.conditions:type_name -> ax.v1alpha1.Condition
-	0,  // 11: ax.v1alpha1.TaskStatus.state:type_name -> ax.v1alpha1.TaskState
-	1,  // 12: ax.v1alpha1.ListTasksResponse.tasks:type_name -> ax.v1alpha1.Task
-	1,  // 13: ax.v1alpha1.CreateTaskRequest.task:type_name -> ax.v1alpha1.Task
-	14, // [14:14] is the sub-list for method output_type
-	14, // [14:14] is the sub-list for method input_type
-	14, // [14:14] is the sub-list for extension type_name
-	14, // [14:14] is the sub-list for extension extendee
-	0,  // [0:14] is the sub-list for field type_name
+	18, // 9: ax.v1alpha1.TaskSpec.budgets:type_name -> ax.v1alpha1.BudgetRef
+	19, // 10: ax.v1alpha1.TaskStatus.ate_template:type_name -> ax.v1alpha1.ObjectRef
+	20, // 11: ax.v1alpha1.TaskStatus.conditions:type_name -> ax.v1alpha1.Condition
+	0,  // 12: ax.v1alpha1.TaskStatus.state:type_name -> ax.v1alpha1.TaskState
+	1,  // 13: ax.v1alpha1.ListTasksResponse.tasks:type_name -> ax.v1alpha1.Task
+	1,  // 14: ax.v1alpha1.CreateTaskRequest.task:type_name -> ax.v1alpha1.Task
+	15, // [15:15] is the sub-list for method output_type
+	15, // [15:15] is the sub-list for method input_type
+	15, // [15:15] is the sub-list for extension type_name
+	15, // [15:15] is the sub-list for extension extendee
+	0,  // [0:15] is the sub-list for field type_name
 }
 
 func init() { file_pkg_apis_v1alpha1_task_proto_init() }
@@ -1031,6 +1062,7 @@ func file_pkg_apis_v1alpha1_task_proto_init() {
 	if File_pkg_apis_v1alpha1_task_proto != nil {
 		return
 	}
+	file_pkg_apis_v1alpha1_budget_proto_init()
 	file_pkg_apis_v1alpha1_common_proto_init()
 	file_pkg_apis_v1alpha1_gateway_proto_init()
 	file_pkg_apis_v1alpha1_workspace_proto_init()

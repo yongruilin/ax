@@ -88,6 +88,9 @@ const MaxTaskYAMLSize = MaxEnvValueSize - 1<<10
 // encoding, so a config near this limit can still be rejected by that limit.
 const MaxTaskConfigSize = 16 << 10
 
+// MaxTaskBudgets is the maximum number of Budgets a Task may bind.
+const MaxTaskBudgets = 8
+
 // ValidateCustom_TaskSpec_Config checks that spec.config fits within
 // MaxTaskConfigSize. The config is otherwise opaque: its schema belongs to the
 // runner, and AX does not interpret it.
@@ -100,4 +103,24 @@ func ValidateCustom_TaskSpec_Config(_ context.Context, _ operation.Operation, fl
 		return field.ErrorList{field.TooLong(fldPath, nil, MaxTaskConfigSize)}
 	}
 	return nil
+}
+
+// ValidateCustom_TaskSpec_Budgets rejects duplicate budget references on a Task.
+// Per-element name validation (+k8s:required, +k8s:format=k8s-short-name) and
+// the maximum item count (+k8s:maxItems=8) are enforced by generated validation.
+func ValidateCustom_TaskSpec_Budgets(_ context.Context, _ operation.Operation, fldPath *field.Path, value, _ []*v1alpha1.BudgetRef) field.ErrorList {
+	var errs field.ErrorList
+	seen := make(map[string]struct{}, len(value))
+	for i, ref := range value {
+		name := ref.GetName()
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			errs = append(errs, field.Duplicate(fldPath.Index(i).Child("name"), name))
+			continue
+		}
+		seen[name] = struct{}{}
+	}
+	return errs
 }

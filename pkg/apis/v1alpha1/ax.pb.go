@@ -39,8 +39,7 @@ var File_pkg_apis_v1alpha1_ax_proto protoreflect.FileDescriptor
 
 const file_pkg_apis_v1alpha1_ax_proto_rawDesc = "" +
 	"\n" +
-	"\x1apkg/apis/v1alpha1/ax.proto\x12\vax.v1alpha1\x1a\x1bgoogle/protobuf/empty.proto\x1a\x1fpkg/apis/v1alpha1/gateway.proto\x1a\x1dpkg/apis/v1alpha1/model.proto\x1a\x1cpkg/apis/v1alpha1/task.proto\x1a!pkg/apis/v1alpha1/workspace.proto2\xed\n" +
-	"\n" +
+	"\x1apkg/apis/v1alpha1/ax.proto\x12\vax.v1alpha1\x1a\x1bgoogle/protobuf/empty.proto\x1a\x1epkg/apis/v1alpha1/budget.proto\x1a\x1fpkg/apis/v1alpha1/gateway.proto\x1a\x1dpkg/apis/v1alpha1/model.proto\x1a\x1cpkg/apis/v1alpha1/task.proto\x1a!pkg/apis/v1alpha1/workspace.proto2\xa2\x0e\n" +
 	"\x02AX\x129\n" +
 	"\aGetTask\x12\x1b.ax.v1alpha1.GetTaskRequest\x1a\x11.ax.v1alpha1.Task\x12J\n" +
 	"\tListTasks\x12\x1d.ax.v1alpha1.ListTasksRequest\x1a\x1e.ax.v1alpha1.ListTasksResponse\x12?\n" +
@@ -51,6 +50,7 @@ const file_pkg_apis_v1alpha1_ax_proto_rawDesc = "" +
 	"\vSuspendTask\x12\x1f.ax.v1alpha1.SuspendTaskRequest\x1a\x11.ax.v1alpha1.Task\x12?\n" +
 	"\n" +
 	"ResumeTask\x12\x1e.ax.v1alpha1.ResumeTaskRequest\x1a\x11.ax.v1alpha1.Task\x12H\n" +
+	"\fGetTaskUsage\x12 .ax.v1alpha1.GetTaskUsageRequest\x1a\x16.ax.v1alpha1.TaskUsage\x12H\n" +
 	"\fGetWorkspace\x12 .ax.v1alpha1.GetWorkspaceRequest\x1a\x16.ax.v1alpha1.Workspace\x12Y\n" +
 	"\x0eListWorkspaces\x12\".ax.v1alpha1.ListWorkspacesRequest\x1a#.ax.v1alpha1.ListWorkspacesResponse\x12N\n" +
 	"\x0fCreateWorkspace\x12#.ax.v1alpha1.CreateWorkspaceRequest\x1a\x16.ax.v1alpha1.Workspace\x12N\n" +
@@ -65,7 +65,12 @@ const file_pkg_apis_v1alpha1_ax_proto_rawDesc = "" +
 	"\n" +
 	"ListModels\x12\x1e.ax.v1alpha1.ListModelsRequest\x1a\x1f.ax.v1alpha1.ListModelsResponse\x12B\n" +
 	"\vUpdateModel\x12\x1f.ax.v1alpha1.UpdateModelRequest\x1a\x12.ax.v1alpha1.Model\x12F\n" +
-	"\vDeleteModel\x12\x1f.ax.v1alpha1.DeleteModelRequest\x1a\x16.google.protobuf.EmptyB(Z&github.com/google/ax/pkg/apis/v1alpha1b\x06proto3"
+	"\vDeleteModel\x12\x1f.ax.v1alpha1.DeleteModelRequest\x1a\x16.google.protobuf.Empty\x12?\n" +
+	"\tGetBudget\x12\x1d.ax.v1alpha1.GetBudgetRequest\x1a\x13.ax.v1alpha1.Budget\x12P\n" +
+	"\vListBudgets\x12\x1f.ax.v1alpha1.ListBudgetsRequest\x1a .ax.v1alpha1.ListBudgetsResponse\x12E\n" +
+	"\fCreateBudget\x12 .ax.v1alpha1.CreateBudgetRequest\x1a\x13.ax.v1alpha1.Budget\x12E\n" +
+	"\fUpdateBudget\x12 .ax.v1alpha1.UpdateBudgetRequest\x1a\x13.ax.v1alpha1.Budget\x12H\n" +
+	"\fDeleteBudget\x12 .ax.v1alpha1.DeleteBudgetRequest\x1a\x16.google.protobuf.EmptyB(Z&github.com/google/ax/pkg/apis/v1alpha1b\x06proto3"
 
 var file_pkg_apis_v1alpha1_ax_proto_goTypes = []any{
 	(*GetTaskRequest)(nil),         // 0: ax.v1alpha1.GetTaskRequest
@@ -74,28 +79,37 @@ var file_pkg_apis_v1alpha1_ax_proto_goTypes = []any{
 	(*DeleteTaskRequest)(nil),      // 3: ax.v1alpha1.DeleteTaskRequest
 	(*SuspendTaskRequest)(nil),     // 4: ax.v1alpha1.SuspendTaskRequest
 	(*ResumeTaskRequest)(nil),      // 5: ax.v1alpha1.ResumeTaskRequest
-	(*GetWorkspaceRequest)(nil),    // 6: ax.v1alpha1.GetWorkspaceRequest
-	(*ListWorkspacesRequest)(nil),  // 7: ax.v1alpha1.ListWorkspacesRequest
-	(*CreateWorkspaceRequest)(nil), // 8: ax.v1alpha1.CreateWorkspaceRequest
-	(*DeleteWorkspaceRequest)(nil), // 9: ax.v1alpha1.DeleteWorkspaceRequest
-	(*GetGatewayRequest)(nil),      // 10: ax.v1alpha1.GetGatewayRequest
-	(*ListGatewaysRequest)(nil),    // 11: ax.v1alpha1.ListGatewaysRequest
-	(*CreateGatewayRequest)(nil),   // 12: ax.v1alpha1.CreateGatewayRequest
-	(*UpdateGatewayRequest)(nil),   // 13: ax.v1alpha1.UpdateGatewayRequest
-	(*DeleteGatewayRequest)(nil),   // 14: ax.v1alpha1.DeleteGatewayRequest
-	(*GetModelRequest)(nil),        // 15: ax.v1alpha1.GetModelRequest
-	(*ListModelsRequest)(nil),      // 16: ax.v1alpha1.ListModelsRequest
-	(*UpdateModelRequest)(nil),     // 17: ax.v1alpha1.UpdateModelRequest
-	(*DeleteModelRequest)(nil),     // 18: ax.v1alpha1.DeleteModelRequest
-	(*Task)(nil),                   // 19: ax.v1alpha1.Task
-	(*ListTasksResponse)(nil),      // 20: ax.v1alpha1.ListTasksResponse
-	(*emptypb.Empty)(nil),          // 21: google.protobuf.Empty
-	(*Workspace)(nil),              // 22: ax.v1alpha1.Workspace
-	(*ListWorkspacesResponse)(nil), // 23: ax.v1alpha1.ListWorkspacesResponse
-	(*Gateway)(nil),                // 24: ax.v1alpha1.Gateway
-	(*ListGatewaysResponse)(nil),   // 25: ax.v1alpha1.ListGatewaysResponse
-	(*Model)(nil),                  // 26: ax.v1alpha1.Model
-	(*ListModelsResponse)(nil),     // 27: ax.v1alpha1.ListModelsResponse
+	(*GetTaskUsageRequest)(nil),    // 6: ax.v1alpha1.GetTaskUsageRequest
+	(*GetWorkspaceRequest)(nil),    // 7: ax.v1alpha1.GetWorkspaceRequest
+	(*ListWorkspacesRequest)(nil),  // 8: ax.v1alpha1.ListWorkspacesRequest
+	(*CreateWorkspaceRequest)(nil), // 9: ax.v1alpha1.CreateWorkspaceRequest
+	(*DeleteWorkspaceRequest)(nil), // 10: ax.v1alpha1.DeleteWorkspaceRequest
+	(*GetGatewayRequest)(nil),      // 11: ax.v1alpha1.GetGatewayRequest
+	(*ListGatewaysRequest)(nil),    // 12: ax.v1alpha1.ListGatewaysRequest
+	(*CreateGatewayRequest)(nil),   // 13: ax.v1alpha1.CreateGatewayRequest
+	(*UpdateGatewayRequest)(nil),   // 14: ax.v1alpha1.UpdateGatewayRequest
+	(*DeleteGatewayRequest)(nil),   // 15: ax.v1alpha1.DeleteGatewayRequest
+	(*GetModelRequest)(nil),        // 16: ax.v1alpha1.GetModelRequest
+	(*ListModelsRequest)(nil),      // 17: ax.v1alpha1.ListModelsRequest
+	(*UpdateModelRequest)(nil),     // 18: ax.v1alpha1.UpdateModelRequest
+	(*DeleteModelRequest)(nil),     // 19: ax.v1alpha1.DeleteModelRequest
+	(*GetBudgetRequest)(nil),       // 20: ax.v1alpha1.GetBudgetRequest
+	(*ListBudgetsRequest)(nil),     // 21: ax.v1alpha1.ListBudgetsRequest
+	(*CreateBudgetRequest)(nil),    // 22: ax.v1alpha1.CreateBudgetRequest
+	(*UpdateBudgetRequest)(nil),    // 23: ax.v1alpha1.UpdateBudgetRequest
+	(*DeleteBudgetRequest)(nil),    // 24: ax.v1alpha1.DeleteBudgetRequest
+	(*Task)(nil),                   // 25: ax.v1alpha1.Task
+	(*ListTasksResponse)(nil),      // 26: ax.v1alpha1.ListTasksResponse
+	(*emptypb.Empty)(nil),          // 27: google.protobuf.Empty
+	(*TaskUsage)(nil),              // 28: ax.v1alpha1.TaskUsage
+	(*Workspace)(nil),              // 29: ax.v1alpha1.Workspace
+	(*ListWorkspacesResponse)(nil), // 30: ax.v1alpha1.ListWorkspacesResponse
+	(*Gateway)(nil),                // 31: ax.v1alpha1.Gateway
+	(*ListGatewaysResponse)(nil),   // 32: ax.v1alpha1.ListGatewaysResponse
+	(*Model)(nil),                  // 33: ax.v1alpha1.Model
+	(*ListModelsResponse)(nil),     // 34: ax.v1alpha1.ListModelsResponse
+	(*Budget)(nil),                 // 35: ax.v1alpha1.Budget
+	(*ListBudgetsResponse)(nil),    // 36: ax.v1alpha1.ListBudgetsResponse
 }
 var file_pkg_apis_v1alpha1_ax_proto_depIdxs = []int32{
 	0,  // 0: ax.v1alpha1.AX.GetTask:input_type -> ax.v1alpha1.GetTaskRequest
@@ -104,40 +118,52 @@ var file_pkg_apis_v1alpha1_ax_proto_depIdxs = []int32{
 	3,  // 3: ax.v1alpha1.AX.DeleteTask:input_type -> ax.v1alpha1.DeleteTaskRequest
 	4,  // 4: ax.v1alpha1.AX.SuspendTask:input_type -> ax.v1alpha1.SuspendTaskRequest
 	5,  // 5: ax.v1alpha1.AX.ResumeTask:input_type -> ax.v1alpha1.ResumeTaskRequest
-	6,  // 6: ax.v1alpha1.AX.GetWorkspace:input_type -> ax.v1alpha1.GetWorkspaceRequest
-	7,  // 7: ax.v1alpha1.AX.ListWorkspaces:input_type -> ax.v1alpha1.ListWorkspacesRequest
-	8,  // 8: ax.v1alpha1.AX.CreateWorkspace:input_type -> ax.v1alpha1.CreateWorkspaceRequest
-	9,  // 9: ax.v1alpha1.AX.DeleteWorkspace:input_type -> ax.v1alpha1.DeleteWorkspaceRequest
-	10, // 10: ax.v1alpha1.AX.GetGateway:input_type -> ax.v1alpha1.GetGatewayRequest
-	11, // 11: ax.v1alpha1.AX.ListGateways:input_type -> ax.v1alpha1.ListGatewaysRequest
-	12, // 12: ax.v1alpha1.AX.CreateGateway:input_type -> ax.v1alpha1.CreateGatewayRequest
-	13, // 13: ax.v1alpha1.AX.UpdateGateway:input_type -> ax.v1alpha1.UpdateGatewayRequest
-	14, // 14: ax.v1alpha1.AX.DeleteGateway:input_type -> ax.v1alpha1.DeleteGatewayRequest
-	15, // 15: ax.v1alpha1.AX.GetModel:input_type -> ax.v1alpha1.GetModelRequest
-	16, // 16: ax.v1alpha1.AX.ListModels:input_type -> ax.v1alpha1.ListModelsRequest
-	17, // 17: ax.v1alpha1.AX.UpdateModel:input_type -> ax.v1alpha1.UpdateModelRequest
-	18, // 18: ax.v1alpha1.AX.DeleteModel:input_type -> ax.v1alpha1.DeleteModelRequest
-	19, // 19: ax.v1alpha1.AX.GetTask:output_type -> ax.v1alpha1.Task
-	20, // 20: ax.v1alpha1.AX.ListTasks:output_type -> ax.v1alpha1.ListTasksResponse
-	19, // 21: ax.v1alpha1.AX.CreateTask:output_type -> ax.v1alpha1.Task
-	21, // 22: ax.v1alpha1.AX.DeleteTask:output_type -> google.protobuf.Empty
-	19, // 23: ax.v1alpha1.AX.SuspendTask:output_type -> ax.v1alpha1.Task
-	19, // 24: ax.v1alpha1.AX.ResumeTask:output_type -> ax.v1alpha1.Task
-	22, // 25: ax.v1alpha1.AX.GetWorkspace:output_type -> ax.v1alpha1.Workspace
-	23, // 26: ax.v1alpha1.AX.ListWorkspaces:output_type -> ax.v1alpha1.ListWorkspacesResponse
-	22, // 27: ax.v1alpha1.AX.CreateWorkspace:output_type -> ax.v1alpha1.Workspace
-	21, // 28: ax.v1alpha1.AX.DeleteWorkspace:output_type -> google.protobuf.Empty
-	24, // 29: ax.v1alpha1.AX.GetGateway:output_type -> ax.v1alpha1.Gateway
-	25, // 30: ax.v1alpha1.AX.ListGateways:output_type -> ax.v1alpha1.ListGatewaysResponse
-	24, // 31: ax.v1alpha1.AX.CreateGateway:output_type -> ax.v1alpha1.Gateway
-	24, // 32: ax.v1alpha1.AX.UpdateGateway:output_type -> ax.v1alpha1.Gateway
-	21, // 33: ax.v1alpha1.AX.DeleteGateway:output_type -> google.protobuf.Empty
-	26, // 34: ax.v1alpha1.AX.GetModel:output_type -> ax.v1alpha1.Model
-	27, // 35: ax.v1alpha1.AX.ListModels:output_type -> ax.v1alpha1.ListModelsResponse
-	26, // 36: ax.v1alpha1.AX.UpdateModel:output_type -> ax.v1alpha1.Model
-	21, // 37: ax.v1alpha1.AX.DeleteModel:output_type -> google.protobuf.Empty
-	19, // [19:38] is the sub-list for method output_type
-	0,  // [0:19] is the sub-list for method input_type
+	6,  // 6: ax.v1alpha1.AX.GetTaskUsage:input_type -> ax.v1alpha1.GetTaskUsageRequest
+	7,  // 7: ax.v1alpha1.AX.GetWorkspace:input_type -> ax.v1alpha1.GetWorkspaceRequest
+	8,  // 8: ax.v1alpha1.AX.ListWorkspaces:input_type -> ax.v1alpha1.ListWorkspacesRequest
+	9,  // 9: ax.v1alpha1.AX.CreateWorkspace:input_type -> ax.v1alpha1.CreateWorkspaceRequest
+	10, // 10: ax.v1alpha1.AX.DeleteWorkspace:input_type -> ax.v1alpha1.DeleteWorkspaceRequest
+	11, // 11: ax.v1alpha1.AX.GetGateway:input_type -> ax.v1alpha1.GetGatewayRequest
+	12, // 12: ax.v1alpha1.AX.ListGateways:input_type -> ax.v1alpha1.ListGatewaysRequest
+	13, // 13: ax.v1alpha1.AX.CreateGateway:input_type -> ax.v1alpha1.CreateGatewayRequest
+	14, // 14: ax.v1alpha1.AX.UpdateGateway:input_type -> ax.v1alpha1.UpdateGatewayRequest
+	15, // 15: ax.v1alpha1.AX.DeleteGateway:input_type -> ax.v1alpha1.DeleteGatewayRequest
+	16, // 16: ax.v1alpha1.AX.GetModel:input_type -> ax.v1alpha1.GetModelRequest
+	17, // 17: ax.v1alpha1.AX.ListModels:input_type -> ax.v1alpha1.ListModelsRequest
+	18, // 18: ax.v1alpha1.AX.UpdateModel:input_type -> ax.v1alpha1.UpdateModelRequest
+	19, // 19: ax.v1alpha1.AX.DeleteModel:input_type -> ax.v1alpha1.DeleteModelRequest
+	20, // 20: ax.v1alpha1.AX.GetBudget:input_type -> ax.v1alpha1.GetBudgetRequest
+	21, // 21: ax.v1alpha1.AX.ListBudgets:input_type -> ax.v1alpha1.ListBudgetsRequest
+	22, // 22: ax.v1alpha1.AX.CreateBudget:input_type -> ax.v1alpha1.CreateBudgetRequest
+	23, // 23: ax.v1alpha1.AX.UpdateBudget:input_type -> ax.v1alpha1.UpdateBudgetRequest
+	24, // 24: ax.v1alpha1.AX.DeleteBudget:input_type -> ax.v1alpha1.DeleteBudgetRequest
+	25, // 25: ax.v1alpha1.AX.GetTask:output_type -> ax.v1alpha1.Task
+	26, // 26: ax.v1alpha1.AX.ListTasks:output_type -> ax.v1alpha1.ListTasksResponse
+	25, // 27: ax.v1alpha1.AX.CreateTask:output_type -> ax.v1alpha1.Task
+	27, // 28: ax.v1alpha1.AX.DeleteTask:output_type -> google.protobuf.Empty
+	25, // 29: ax.v1alpha1.AX.SuspendTask:output_type -> ax.v1alpha1.Task
+	25, // 30: ax.v1alpha1.AX.ResumeTask:output_type -> ax.v1alpha1.Task
+	28, // 31: ax.v1alpha1.AX.GetTaskUsage:output_type -> ax.v1alpha1.TaskUsage
+	29, // 32: ax.v1alpha1.AX.GetWorkspace:output_type -> ax.v1alpha1.Workspace
+	30, // 33: ax.v1alpha1.AX.ListWorkspaces:output_type -> ax.v1alpha1.ListWorkspacesResponse
+	29, // 34: ax.v1alpha1.AX.CreateWorkspace:output_type -> ax.v1alpha1.Workspace
+	27, // 35: ax.v1alpha1.AX.DeleteWorkspace:output_type -> google.protobuf.Empty
+	31, // 36: ax.v1alpha1.AX.GetGateway:output_type -> ax.v1alpha1.Gateway
+	32, // 37: ax.v1alpha1.AX.ListGateways:output_type -> ax.v1alpha1.ListGatewaysResponse
+	31, // 38: ax.v1alpha1.AX.CreateGateway:output_type -> ax.v1alpha1.Gateway
+	31, // 39: ax.v1alpha1.AX.UpdateGateway:output_type -> ax.v1alpha1.Gateway
+	27, // 40: ax.v1alpha1.AX.DeleteGateway:output_type -> google.protobuf.Empty
+	33, // 41: ax.v1alpha1.AX.GetModel:output_type -> ax.v1alpha1.Model
+	34, // 42: ax.v1alpha1.AX.ListModels:output_type -> ax.v1alpha1.ListModelsResponse
+	33, // 43: ax.v1alpha1.AX.UpdateModel:output_type -> ax.v1alpha1.Model
+	27, // 44: ax.v1alpha1.AX.DeleteModel:output_type -> google.protobuf.Empty
+	35, // 45: ax.v1alpha1.AX.GetBudget:output_type -> ax.v1alpha1.Budget
+	36, // 46: ax.v1alpha1.AX.ListBudgets:output_type -> ax.v1alpha1.ListBudgetsResponse
+	35, // 47: ax.v1alpha1.AX.CreateBudget:output_type -> ax.v1alpha1.Budget
+	35, // 48: ax.v1alpha1.AX.UpdateBudget:output_type -> ax.v1alpha1.Budget
+	27, // 49: ax.v1alpha1.AX.DeleteBudget:output_type -> google.protobuf.Empty
+	25, // [25:50] is the sub-list for method output_type
+	0,  // [0:25] is the sub-list for method input_type
 	0,  // [0:0] is the sub-list for extension type_name
 	0,  // [0:0] is the sub-list for extension extendee
 	0,  // [0:0] is the sub-list for field type_name
@@ -148,6 +174,7 @@ func file_pkg_apis_v1alpha1_ax_proto_init() {
 	if File_pkg_apis_v1alpha1_ax_proto != nil {
 		return
 	}
+	file_pkg_apis_v1alpha1_budget_proto_init()
 	file_pkg_apis_v1alpha1_gateway_proto_init()
 	file_pkg_apis_v1alpha1_model_proto_init()
 	file_pkg_apis_v1alpha1_task_proto_init()

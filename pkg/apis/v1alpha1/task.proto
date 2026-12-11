@@ -17,6 +17,7 @@ syntax = "proto3";
 package ax.v1alpha1;
 
 import "google/protobuf/struct.proto";
+import "pkg/apis/v1alpha1/budget.proto";
 import "pkg/apis/v1alpha1/common.proto";
 import "pkg/apis/v1alpha1/gateway.proto";
 import "pkg/apis/v1alpha1/workspace.proto";
@@ -99,6 +100,14 @@ message TaskSpec {
   // Logical multi-turn session / conversation thread ID. Defaults to
   // metadata.uid on CreateTask if unset.
   string session_id = 9;
+
+  // budgets binds the Task to up to 8 distinct Budgets in the same atespace.
+  // References are immutable once the Task is created.
+  //
+  // +k8s:optional
+  // +k8s:maxItems=8
+  // +k8s:customValidation # distinct budget names
+  repeated BudgetRef budgets = 10;
 }
 
 message EnvVar {
@@ -161,6 +170,11 @@ message ListTasksRequest {
   // Page token from a previous ListTasks response. Leave empty for the first
   // page.
   string page_token = 3;
+  // List only the tasks that bind the Budget of this name.
+  //
+  // +k8s:optional
+  // +k8s:format=k8s-short-name
+  string budget = 4;
 }
 
 message ListTasksResponse {

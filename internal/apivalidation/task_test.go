@@ -92,6 +92,52 @@ func TestValidateCreateTaskRequest(t *testing.T) {
 			req:  task(&v1alpha1.TaskSpec{Profile: img, Gateway: &v1alpha1.GatewayRef{}}),
 			want: field.ErrorList{field.Required(spec.Child("gateway", "name"), "")},
 		},
+		{name: "single budget", req: task(&v1alpha1.TaskSpec{Profile: img, Budgets: []*v1alpha1.BudgetRef{{Name: "fix-42"}}})},
+		{
+			name: "max distinct budgets",
+			req: task(&v1alpha1.TaskSpec{
+				Profile: img,
+				Budgets: []*v1alpha1.BudgetRef{
+					{Name: "b1"}, {Name: "b2"}, {Name: "b3"}, {Name: "b4"},
+					{Name: "b5"}, {Name: "b6"}, {Name: "b7"}, {Name: "b8"},
+				},
+			}),
+		},
+		{
+			name: "too many budgets",
+			req: task(&v1alpha1.TaskSpec{
+				Profile: img,
+				Budgets: []*v1alpha1.BudgetRef{
+					{Name: "b1"}, {Name: "b2"}, {Name: "b3"}, {Name: "b4"},
+					{Name: "b5"}, {Name: "b6"}, {Name: "b7"}, {Name: "b8"},
+					{Name: "b9"},
+				},
+			}),
+			want: field.ErrorList{field.TooMany(spec.Child("budgets"), 9, apivalidation.MaxTaskBudgets).WithOrigin("maxItems")},
+		},
+		{
+			name: "duplicate budgets",
+			req: task(&v1alpha1.TaskSpec{
+				Profile: img,
+				Budgets: []*v1alpha1.BudgetRef{{Name: "fix-42"}, {Name: "team-pool"}, {Name: "fix-42"}},
+			}),
+			want: field.ErrorList{field.Duplicate(spec.Child("budgets").Index(2).Child("name"), "fix-42")},
+		},
+		{
+			name: "nameless budget",
+			req:  task(&v1alpha1.TaskSpec{Profile: img, Budgets: []*v1alpha1.BudgetRef{{}}}),
+			want: field.ErrorList{field.Required(spec.Child("budgets").Index(0).Child("name"), "")},
+		},
+		{
+			name: "invalid budget name",
+			req:  task(&v1alpha1.TaskSpec{Profile: img, Budgets: []*v1alpha1.BudgetRef{{Name: "Bad_Budget"}}}),
+			want: field.ErrorList{field.Invalid(spec.Child("budgets").Index(0).Child("name"), nil, "").WithOrigin("format=k8s-short-name")},
+		},
+		{
+			name: "nil budget ref",
+			req:  task(&v1alpha1.TaskSpec{Profile: img, Budgets: []*v1alpha1.BudgetRef{nil}}),
+			want: field.ErrorList{field.Required(spec.Child("budgets").Index(0), "")},
+		},
 		{name: "goal and session_id", req: task(&v1alpha1.TaskSpec{Profile: img, Goal: &v1alpha1.Goal{Text: "Fix failing unit tests"}, SessionId: "session-42"})},
 		{name: "config", req: task(&v1alpha1.TaskSpec{Profile: img, Config: mustStruct(t, map[string]any{"suite": "swe", "shard": map[string]any{"index": 7}})})},
 		{
@@ -137,6 +183,8 @@ func TestValidateListTasksRequest(t *testing.T) {
 	}{
 		{name: "zero page size", req: &v1alpha1.ListTasksRequest{}},
 		{name: "negative page size", req: &v1alpha1.ListTasksRequest{PageSize: -1}, want: field.ErrorList{field.Invalid(field.NewPath("page_size"), nil, "").WithOrigin("minimum")}},
+		{name: "budget", req: &v1alpha1.ListTasksRequest{Budget: "team"}},
+		{name: "budget that is no name", req: &v1alpha1.ListTasksRequest{Budget: "Team A"}, want: field.ErrorList{field.Invalid(field.NewPath("budget"), nil, "").WithOrigin("format=k8s-short-name")}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

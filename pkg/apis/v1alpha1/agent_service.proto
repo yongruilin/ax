@@ -19,6 +19,7 @@ package ax.v1alpha1;
 import "google/protobuf/empty.proto";
 import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
+import "pkg/apis/v1alpha1/budget.proto";
 
 option go_package = "github.com/google/ax/pkg/apis/v1alpha1";
 
@@ -174,6 +175,8 @@ message Event {
     PermissionRequestEvent permission_request = 107;
     // The decision on a permission request.
     PermissionResponseEvent permission_response = 108;
+    // Cumulative token and tool-call usage for an in-flight or completed input.
+    UsageEvent usage = 109;
   }
 }
 
@@ -191,6 +194,9 @@ message SessionStateEvent {
   string error = 3;
   // Token usage of the input or compaction, when the agent reports it.
   Usage usage = 4;
+  // Immutable UUID identifying the input (epoch) that ended, matching
+  // UsageEvent.input_id for idempotent budget accounting.
+  string input_id = 5;
 }
 
 // InputEvent is an input to a session: what the client sends in a
@@ -244,6 +250,19 @@ message PermissionResponseEvent {
   string message = 4;
 }
 
+// UsageEvent reports cumulative token and tool-call usage within a single
+// input (epoch). Emitted mid-input after each LLM turn or tool call so
+// budget controllers can enforce limits before a multi-step turn completes.
+message UsageEvent {
+  // Immutable UUID identifying the input (epoch) within the session.
+  string input_id = 1;
+  // Cumulative token usage for input_id, normalized to OTel GenAI inclusive
+  // semantics (input_tokens includes cached reads and cache writes).
+  Usage usage = 2;
+  // Cumulative LLM tool_use calls made during input_id.
+  int64 tool_calls = 3;
+}
+
 // --- RPC Request & Response Messages ---
 
 message CreateSessionRequest {
@@ -251,6 +270,20 @@ message CreateSessionRequest {
   string atespace = 1;
   // ID of the new session. Must be a UUID. Empty generates one.
   string session_id = 2;
+  // Name of an existing task that runs the session's agent, instead of a new
+  // task of the default agent. The session's ID is the task's spec.sessionId,
+  // so session_id must be empty or equal to it. The task's budgets apply to
+  // the session. Cannot be set together with budgets.
+  //
+  // +k8s:optional
+  // +k8s:format=k8s-short-name
+  string task_name = 3;
+  // Budgets that the session's new task binds. Cannot be set together with
+  // task_name.
+  //
+  // +k8s:optional
+  // +k8s:maxItems=8
+  repeated BudgetRef budgets = 4;
 }
 
 message SendRequest {
