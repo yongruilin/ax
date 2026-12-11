@@ -43,7 +43,9 @@ func printTaskRow(w io.Writer, t *v1alpha1.Task) {
 	)
 }
 
-func describeTask(out io.Writer, task *v1alpha1.Task) {
+// describeTask prints a task. usage is what the task has used, for a task that
+// binds budgets, and nil otherwise.
+func describeTask(out io.Writer, task *v1alpha1.Task, usage *v1alpha1.TaskUsage) {
 	meta := task.GetMetadata()
 	st := task.GetStatus()
 	spec := task.GetSpec()
@@ -78,6 +80,13 @@ func describeTask(out io.Writer, task *v1alpha1.Task) {
 		if gw := spec.GetGateway().GetName(); gw != "" {
 			fmt.Fprintf(out, "Gateway:      %s\n", gw)
 		}
+		if budgets := spec.GetBudgets(); len(budgets) > 0 {
+			names := make([]string, 0, len(budgets))
+			for _, b := range budgets {
+				names = append(names, b.GetName())
+			}
+			fmt.Fprintf(out, "Budgets:      %s\n", strings.Join(names, ", "))
+		}
 		describeWorkspaceProfile(out, spec.GetProfile())
 		if cmds := spec.GetCommands(); len(cmds) > 0 {
 			fmt.Fprintf(out, "Commands:     %v\n", cmds)
@@ -93,6 +102,10 @@ func describeTask(out io.Writer, task *v1alpha1.Task) {
 				}
 			}
 		}
+	}
+
+	if usage != nil {
+		describeTaskUsage(out, usage)
 	}
 
 	if conditions := st.GetConditions(); len(conditions) > 0 {
