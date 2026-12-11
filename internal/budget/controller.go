@@ -30,6 +30,7 @@ import (
 	"github.com/google/ax/internal/store"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -53,10 +54,15 @@ type ActorClient interface {
 	SuspendActor(ctx context.Context, atespace, actorName string) error
 }
 
-// AgentDialer opens an AgentServiceClient connected to the sandboxed agent
-// running inside taskName in atespace, returning a cleanup function to close
-// the underlying connection.
-type AgentDialer func(ctx context.Context, atespace, taskName string) (v1alpha1.AgentServiceClient, func(), error)
+// AgentEvents is the part of v1alpha1.AgentServiceClient that the controller
+// uses: it follows the events of a session.
+type AgentEvents interface {
+	StreamEvents(ctx context.Context, in *v1alpha1.StreamEventsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[v1alpha1.Event], error)
+}
+
+// AgentDialer returns the agent that runs in the task taskName of atespace,
+// and a function that releases what the returned agent holds.
+type AgentDialer func(ctx context.Context, atespace, taskName string) (AgentEvents, func(), error)
 
 // Options configures a budget Controller.
 type Options struct {

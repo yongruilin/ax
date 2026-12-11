@@ -50,13 +50,26 @@ func TestStoredStatus(t *testing.T) {
 }
 
 // TestTasksGoThroughHelpers fails if any code in the package other than the
-// task helpers calls a task method on s.store, which would skip the split
-// between stored and Substrate-owned status.
+// task helpers calls a task-record method on s.store, which would skip the
+// split between stored and Substrate-owned status.
 func TestTasksGoThroughHelpers(t *testing.T) {
 	helpers := map[string]bool{
 		"getStoredTask": true, "getTask": true, "listTasks": true,
 		"saveTask": true, "updateTask": true, "deleteTask": true,
 		"findTaskByWorkspace": true, "findTaskByGateway": true,
+	}
+	// Task-record CRUD/index methods that must go through the task helpers.
+	// Budget ledger, condition, cursor, and session-routing methods
+	// (BindTaskBudgets, GetTaskUsage, RemoveTaskCondition, FindTaskBySessionID,
+	// etc.) do not replace stored TaskStatus or expose Substrate-owned status.
+	taskRecordMethods := map[string]bool{
+		"SaveTask":                 true,
+		"GetTask":                  true,
+		"ListTasks":                true,
+		"UpdateTaskStatus":         true,
+		"DeleteTask":               true,
+		"ListTaskNamesByWorkspace": true,
+		"ListTaskNamesByGateway":   true,
 	}
 	files, err := filepath.Glob("*.go")
 	if err != nil {
@@ -78,7 +91,7 @@ func TestTasksGoThroughHelpers(t *testing.T) {
 			}
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				sel, ok := n.(*ast.SelectorExpr)
-				if !ok || !strings.Contains(sel.Sel.Name, "Task") {
+				if !ok || !taskRecordMethods[sel.Sel.Name] {
 					return true
 				}
 				if recv, ok := sel.X.(*ast.SelectorExpr); ok && recv.Sel.Name == "store" {

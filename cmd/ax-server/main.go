@@ -28,6 +28,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/ax/internal/budget"
 	"github.com/google/ax/internal/controller"
 	"github.com/google/ax/internal/defaultagent"
 	"github.com/google/ax/internal/server"
@@ -164,9 +165,22 @@ func main() {
 		RunnerImage: runnerVolumeImage,
 	})
 	manager.WorkspaceManager = workspaces
+	actors, err := controller.DialActors(routerURL, grpc.WithStatsHandler(telemetry.ClientStatsHandler()))
+	if err != nil {
+		slog.Error("connecting to the router", "error", err)
+		os.Exit(1)
+	}
+	defer actors.Close()
+	taskAgents := v1alpha1.NewAgentServiceClient(actors)
+	// The budget controller follows the events of the sessions that run in
+	// tasks with budgets, and suspends the tasks of an exhausted Budget.
+	budgetCtrl := budget.NewController(backend, backend, subClient, budget.Options{
+		AgentDialer: server.TaskAgentDialer(taskAgents),
+	})
 	srv := server.NewServer(backend, manager, server.Options{
 		Locker:           backend,
 		WorkspaceManager: workspaces,
+		BudgetController: budgetCtrl,
 	})
 	// With a default agent image, each AgentService session runs the default
 	// agent in a task of its own and ax-server only forwards the session's
@@ -179,16 +193,10 @@ func main() {
 		slog.Error("initializing default agent", "error", err)
 		os.Exit(1)
 	}
-	actors, err := controller.DialActors(routerURL, grpc.WithStatsHandler(telemetry.ClientStatsHandler()))
-	if err != nil {
-		slog.Error("connecting to the router", "error", err)
-		os.Exit(1)
-	}
-	defer actors.Close()
 	v1alpha1.RegisterAgentServiceServer(srv.GRPCServer(), server.NewAgentService(srv, server.AgentServiceOptions{
 		Image:     defaultAgentImage,
 		Gateway:   defaultAgentGateway,
-		Agents:    v1alpha1.NewAgentServiceClient(actors),
+		Agents:    taskAgents,
 		InProcess: inProcessAgent,
 	}))
 
@@ -202,6 +210,7 @@ func main() {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	budgetCtrl.Start(ctx)
 
 	go func() {
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -227,11 +236,18 @@ func main() {
 	<-ctx.Done()
 	slog.Info("shutting down ax-server")
 
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// The budget controller may be suspending the tasks of an exhausted
+	// Budget, so it gets longer to finish than the listeners do.
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer shutdownCancel()
-	_ = httpServer.Shutdown(shutdownCtx)
+	listenersCtx, listenersCancel := context.WithTimeout(shutdownCtx, 5*time.Second)
+	_ = httpServer.Shutdown(listenersCtx)
 	if metricsServer != nil {
-		_ = metricsServer.Shutdown(shutdownCtx)
+		_ = metricsServer.Shutdown(listenersCtx)
+	}
+	listenersCancel()
+	if err := budgetCtrl.Shutdown(shutdownCtx); err != nil {
+		slog.Warn("stopping the budget controller", "error", err)
 	}
 }
 

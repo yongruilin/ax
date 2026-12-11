@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/google/ax/internal/apivalidation"
+	"github.com/google/ax/internal/budget"
 	"github.com/google/ax/internal/controller"
 	"github.com/google/ax/internal/lock"
 	"github.com/google/ax/internal/store"
@@ -51,6 +52,10 @@ type Options struct {
 	// When omitted, NewServer constructs one backed by taskManager's Substrate
 	// client and Locker; it has no SetupRunner, so it does not pre-warm.
 	WorkspaceManager *controller.WorkspaceManager
+	// BudgetController enforces Budget limits and watches AgentService streams
+	// for budgeted tasks. When omitted, NewServer constructs one backed by
+	// store, Locker, and taskManager's Substrate client (without an AgentDialer).
+	BudgetController *budget.Controller
 }
 
 // Server provides the gRPC API for AX.
@@ -60,6 +65,7 @@ type Server struct {
 	locker      lock.Locker
 	taskManager *controller.TaskManager
 	workspaces  *controller.WorkspaceManager
+	budgetCtrl  *budget.Controller
 	// substrate is the taskManager's client. It is read for the parts of a
 	// task's status owned by its actor, which the store never holds.
 	substrate  *substrate.Client
@@ -86,12 +92,17 @@ func NewServer(s store.Store, taskManager *controller.TaskManager, opts ...Optio
 			Store:  s,
 		})
 	}
+	budgetCtrl := opt.BudgetController
+	if budgetCtrl == nil {
+		budgetCtrl = budget.NewController(s, locker, taskManager.Client())
+	}
 
 	srv := &Server{
 		store:       s,
 		locker:      locker,
 		taskManager: taskManager,
 		workspaces:  workspaces,
+		budgetCtrl:  budgetCtrl,
 		substrate:   taskManager.Client(),
 	}
 	srv.grpcServer = grpc.NewServer(grpc.StatsHandler(telemetry.ServerStatsHandler(func() map[string]grpc.ServiceInfo {
@@ -150,12 +161,45 @@ func (s *Server) ListTasks(ctx context.Context, req *v1alpha1.ListTasksRequest) 
 	if err != nil {
 		return nil, err
 	}
+	if req.GetBudget() != "" {
+		return s.listTasksOfBudget(ctx, atespace, req.GetBudget(), offset, size)
+	}
 	// One task more than the page shows whether another page follows.
 	tasks, err := s.listTasks(ctx, atespace, size+1, offset)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "listing tasks: %v", err)
 	}
 	tasks, next := pageOf(tasks, atespace, offset, size)
+	return &v1alpha1.ListTasksResponse{Tasks: tasks, NextPageToken: next}, nil
+}
+
+// listTasksOfBudget returns the page of the tasks that bind the Budget named
+// budget in atespace, in name order. It fails with NotFound when there is no
+// such Budget.
+func (s *Server) listTasksOfBudget(ctx context.Context, atespace, budget string, offset, size int64) (*v1alpha1.ListTasksResponse, error) {
+	ns := atespaceOrDefault(atespace)
+	if _, err := s.store.GetBudget(ctx, ns, budget); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, status.Errorf(codes.NotFound, "budget %q not found in atespace %q", budget, ns)
+		}
+		return nil, status.Errorf(codes.Internal, "getting budget %q: %v", budget, err)
+	}
+	names, err := s.store.ListActiveTaskNamesForBudget(ctx, ns, budget)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "listing the tasks of budget %q: %v", budget, err)
+	}
+	names, next := pageOf(names[min(offset, int64(len(names))):], atespace, offset, size)
+	tasks := make([]*v1alpha1.Task, 0, len(names))
+	for _, name := range names {
+		task, err := s.getTask(ctx, ns, name)
+		if errors.Is(err, store.ErrNotFound) {
+			continue // deleted since the names were listed
+		}
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "getting task %q: %v", name, err)
+		}
+		tasks = append(tasks, task)
+	}
 	return &v1alpha1.ListTasksResponse{Tasks: tasks, NextPageToken: next}, nil
 }
 
@@ -235,6 +279,13 @@ func (s *Server) CreateTask(ctx context.Context, req *v1alpha1.CreateTaskRequest
 			return nil, status.Errorf(codes.Internal, "getting gateway %q: %v", gwName, err)
 		}
 	}
+	// Verify every bound Budget exists and is ACTIVE before provisioning the
+	// Substrate actor so no orphan actor is leaked on failure. Budget locks
+	// are released before any Substrate RPC.
+	budgetNames := extractSortedBudgetNames(task.GetSpec().GetBudgets())
+	if err := s.checkBudgetsActiveForTask(ctx, atespace, "create", taskName, budgetNames); err != nil {
+		return nil, err
+	}
 
 	if task.Spec == nil {
 		task.Spec = &v1alpha1.TaskSpec{}
@@ -258,7 +309,7 @@ func (s *Server) CreateTask(ctx context.Context, req *v1alpha1.CreateTaskRequest
 	if task.Spec.SessionId == "" {
 		task.Spec.SessionId = task.Metadata.Uid
 	}
-	if err := s.saveNewTask(ctx, task, workspace, gateway); err != nil {
+	if err := s.saveNewTask(ctx, task, workspace, gateway, budgetNames); err != nil {
 		s.deleteFailedCreate(ctx, task)
 		return nil, err
 	}
@@ -278,11 +329,12 @@ func (s *Server) deleteFailedCreate(ctx context.Context, task *v1alpha1.Task) {
 	}
 }
 
-// saveNewTask stores the task that CreateTask has provisioned. DeleteWorkspace
-// and DeleteGateway refuse an object that a stored task binds, so the
-// Workspace and the Gateway stay locked while the task is stored, and the
-// save fails if either was deleted since CreateTask read it.
-func (s *Server) saveNewTask(ctx context.Context, task *v1alpha1.Task, workspace *v1alpha1.Workspace, gateway *v1alpha1.Gateway) error {
+// saveNewTask stores the task that CreateTask has provisioned. DeleteWorkspace,
+// DeleteGateway, and DeleteBudget refuse an object that a stored task binds, so
+// the Workspace, Gateway, and Budgets stay locked while the task is bound and
+// stored, and the save fails if any was deleted or exhausted since CreateTask
+// read it.
+func (s *Server) saveNewTask(ctx context.Context, task *v1alpha1.Task, workspace *v1alpha1.Workspace, gateway *v1alpha1.Gateway, budgetNames []string) error {
 	atespace := task.GetMetadata().GetAtespace()
 	unlockWorkspace, err := lockBound(ctx, s, "workspace", atespace, workspace, s.store.GetWorkspace)
 	if err != nil {
@@ -294,7 +346,28 @@ func (s *Server) saveNewTask(ctx context.Context, task *v1alpha1.Task, workspace
 		return err
 	}
 	defer unlockGateway()
+	unlockBudgets, err := s.lockBudgetsShared(ctx, atespace, budgetNames)
+	if err != nil {
+		return err
+	}
+	defer unlockBudgets()
+
+	if len(budgetNames) > 0 {
+		if err := s.store.BindTaskBudgets(ctx, atespace, task.GetMetadata().GetUid(), task.GetMetadata().GetName(), budgetNames); err != nil {
+			switch {
+			case errors.Is(err, store.ErrBudgetNotFound):
+				return status.Errorf(codes.NotFound, "binding task budgets: %v", err)
+			case errors.Is(err, store.ErrBudgetExhausted):
+				return status.Errorf(codes.FailedPrecondition, "binding task budgets: %v", err)
+			default:
+				return status.Errorf(codes.Internal, "binding task budgets: %v", err)
+			}
+		}
+	}
 	if err := s.saveTask(ctx, task); err != nil {
+		if len(budgetNames) > 0 {
+			_ = s.store.MarkTaskDeletedInBudgets(ctx, atespace, task.GetMetadata().GetUid())
+		}
 		return status.Errorf(codes.Internal, "saving task: %v", err)
 	}
 	return nil
@@ -335,6 +408,10 @@ func (s *Server) DeleteTask(ctx context.Context, req *v1alpha1.DeleteTaskRequest
 	}
 	defer unlock()
 
+	if s.budgetCtrl != nil {
+		s.budgetCtrl.StopWatchingTask(atespace, task.GetMetadata().GetUid())
+	}
+
 	// Mark the task with delete_time while actor cleanup is in progress.
 	if task.Metadata == nil {
 		task.Metadata = &v1alpha1.ObjectMeta{Atespace: atespace, Name: req.Name}
@@ -365,6 +442,9 @@ func (s *Server) SuspendTask(ctx context.Context, req *v1alpha1.SuspendTaskReque
 	if task.Status == nil {
 		task.Status = &v1alpha1.TaskStatus{}
 	}
+	if s.budgetCtrl != nil {
+		s.budgetCtrl.StopWatchingTask(atespace, task.GetMetadata().GetUid())
+	}
 	if err := s.taskManager.Suspend(ctx, task); err != nil {
 		return nil, substrateError(err, "suspending task on substrate")
 	}
@@ -393,6 +473,32 @@ func (s *Server) ResumeTask(ctx context.Context, req *v1alpha1.ResumeTaskRequest
 		task.Status = &v1alpha1.TaskStatus{}
 	}
 
+	// Enforce bound Budgets: lock lexicographically ONLY around the microsecond
+	// DB state check and release BEFORE calling taskManager.Resume (Appendix B).
+	boundBudgets, err := s.store.ListBudgetsForTask(ctx, atespace, task.GetMetadata().GetUid())
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "listing budgets for task: %v", err)
+	}
+	if len(boundBudgets) > 0 {
+		budgetNames := make([]string, 0, len(boundBudgets))
+		for _, b := range boundBudgets {
+			if n := b.GetMetadata().GetName(); n != "" {
+				budgetNames = append(budgetNames, n)
+			}
+		}
+		slices.Sort(budgetNames)
+		budgetNames = slices.Compact(budgetNames)
+		if err := s.checkBudgetsActiveForTask(ctx, atespace, "resume", req.Name, budgetNames); err != nil {
+			return nil, err
+		}
+	}
+	if conds, removed := store.RemoveCondition(task.Status.Conditions, v1alpha1.ConditionBudgetSatisfied); removed {
+		task.Status.Conditions = conds
+		if err := s.store.RemoveTaskCondition(ctx, atespace, req.Name, v1alpha1.ConditionBudgetSatisfied); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return nil, status.Errorf(codes.Internal, "clearing BudgetSatisfied condition: %v", err)
+		}
+	}
+
 	ws, err := s.fetchWorkspace(ctx, atespace, task)
 	if err != nil {
 		return nil, err
@@ -403,6 +509,18 @@ func (s *Server) ResumeTask(ctx context.Context, req *v1alpha1.ResumeTaskRequest
 	}
 	if err := s.clearStoredTaskState(ctx, task); err != nil {
 		return nil, err
+	}
+	if len(task.GetSpec().GetBudgets()) > 0 && s.budgetCtrl != nil {
+		name, uid := task.GetMetadata().GetName(), task.GetMetadata().GetUid()
+		if conditionTrue(task, v1alpha1.ConditionMeteringActive) {
+			// The agent of the task's session reports its usage in the
+			// session's events. Follow them again.
+			s.budgetCtrl.EnsureWatchingTask(ctx, atespace, name, uid, task.GetSpec().GetSessionId())
+		} else {
+			// Nothing reports the usage of this task, so its budgets cannot
+			// stop it.
+			s.budgetCtrl.EmitUnmeteredTaskWarning(ctx, atespace, name, uid, extractSortedBudgetNames(task.GetSpec().GetBudgets()))
+		}
 	}
 
 	// Report the actor as it is now, as GetTask would.
@@ -510,6 +628,7 @@ func (s *Server) listTasks(ctx context.Context, atespace string, limit, offset i
 		}
 		for _, t := range group {
 			setActorStatus(t, byName[t.GetMetadata().GetName()], err)
+			setBudgetConditions(t)
 		}
 	}
 	return tasks, nil
@@ -556,7 +675,8 @@ func (s *Server) updateTask(ctx context.Context, atespace, name string, st *v1al
 
 // storedStatus returns the part of a task's status that AX owns and stores. The
 // actor name, actor UID, state, and Ready condition, which follow from the
-// actor's live state on Agent Substrate, are dropped. st is not modified; a nil
+// actor's live state on Agent Substrate, are dropped, and so are the budget
+// conditions that setBudgetConditions fills in. st is not modified; a nil
 // st returns an empty non-nil TaskStatus.
 func storedStatus(st *v1alpha1.TaskStatus) *v1alpha1.TaskStatus {
 	out := &v1alpha1.TaskStatus{}
@@ -568,12 +688,70 @@ func storedStatus(st *v1alpha1.TaskStatus) *v1alpha1.TaskStatus {
 	out.State = v1alpha1.TaskState_TASK_STATE_UNSPECIFIED
 	conds := out.Conditions[:0]
 	for _, c := range out.Conditions {
-		if c.GetType() != v1alpha1.ConditionReady {
+		if c.GetType() != v1alpha1.ConditionReady && !isDefaultBudgetCondition(c) {
 			conds = append(conds, c)
 		}
 	}
 	out.Conditions = conds
 	return out
+}
+
+// Budget conditions.
+//
+// A task that binds budgets reports BudgetSatisfied and MeteringActive. The
+// store holds each of them only when it is the exception: BudgetSatisfied
+// when it is False, because a Budget is exhausted, and MeteringActive when it
+// is True, because an AgentService session runs in the task. A task read from
+// the store gets the other values filled in.
+
+// setBudgetConditions fills in the budget conditions that the store does not
+// hold for a task that binds budgets.
+func setBudgetConditions(task *v1alpha1.Task) {
+	if len(task.GetSpec().GetBudgets()) == 0 {
+		return
+	}
+	has := func(condType string) bool {
+		for _, c := range task.GetStatus().GetConditions() {
+			if c.GetType() == condType {
+				return true
+			}
+		}
+		return false
+	}
+	if task.Status == nil {
+		task.Status = &v1alpha1.TaskStatus{}
+	}
+	now := timestamppb.Now()
+	if !has(v1alpha1.ConditionBudgetSatisfied) {
+		task.Status.Conditions = append(task.Status.Conditions, &v1alpha1.Condition{
+			Type:       v1alpha1.ConditionBudgetSatisfied,
+			Status:     "True",
+			Reason:     v1alpha1.ReasonWithinLimits,
+			Message:    "Every bound budget is within its limits",
+			UpdateTime: now,
+		})
+	}
+	if !has(v1alpha1.ConditionMeteringActive) {
+		task.Status.Conditions = append(task.Status.Conditions, &v1alpha1.Condition{
+			Type:       v1alpha1.ConditionMeteringActive,
+			Status:     "False",
+			Reason:     v1alpha1.ReasonUnmeteredTask,
+			Message:    "No AgentService session runs in the task, so nothing reports its usage and its budgets cannot stop it",
+			UpdateTime: now,
+		})
+	}
+}
+
+// isDefaultBudgetCondition reports whether c is a budget condition that
+// setBudgetConditions fills in, which is not stored.
+func isDefaultBudgetCondition(c *v1alpha1.Condition) bool {
+	switch c.GetType() {
+	case v1alpha1.ConditionBudgetSatisfied:
+		return c.GetStatus() == "True"
+	case v1alpha1.ConditionMeteringActive:
+		return c.GetStatus() != "True"
+	}
+	return false
 }
 
 // deleteTask removes a task's actor and templates from Substrate, then its
@@ -593,19 +771,26 @@ func (s *Server) deleteTask(ctx context.Context, task *v1alpha1.Task) error {
 		}
 		return status.Errorf(codes.Internal, "cleaning up substrate resources for task %s/%s: %v", atespace, name, err)
 	}
+	if uid := task.GetMetadata().GetUid(); uid != "" {
+		if err := s.store.MarkTaskDeletedInBudgets(ctx, atespace, uid); err != nil {
+			return status.Errorf(codes.Internal, "marking task deleted in budgets: %v", err)
+		}
+	}
 	if err := s.store.DeleteTask(ctx, atespace, name); err != nil {
 		return status.Errorf(codes.Internal, "deleting task record: %v", err)
 	}
 	return nil
 }
 
-// applyActor fills in the Substrate-owned status of task from its actor.
+// applyActor fills in the Substrate-owned status of task from its actor, and
+// the budget conditions that the store does not hold.
 func (s *Server) applyActor(ctx context.Context, task *v1alpha1.Task) {
 	actor, err := s.substrate.GetActor(ctx, task.GetMetadata().GetAtespace(), task.GetMetadata().GetName())
 	if status.Code(err) == codes.NotFound {
 		actor, err = nil, nil
 	}
 	setActorStatus(task, actor, err)
+	setBudgetConditions(task)
 }
 
 // setActorStatus overlays the actor's state on the task's status: actor name,

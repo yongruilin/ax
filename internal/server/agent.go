@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/ax/internal/apivalidation"
 	"github.com/google/ax/internal/controller"
 	"github.com/google/ax/internal/store"
 	"github.com/google/ax/pkg/apis/v1alpha1"
@@ -81,6 +82,12 @@ type AgentServiceOptions struct {
 // because only an input is worth running the agent for. DeleteSession deletes
 // the task.
 //
+// CreateSession can instead run the session in a task that exists and binds
+// budgets (CreateSessionRequest.task_name), or bind budgets to the session's
+// new task (CreateSessionRequest.budgets). The agent's usage then counts
+// against the task's budgets: the budget controller follows the session's
+// events, and an exhausted Budget fails Send with FAILED_PRECONDITION.
+//
 // A session that has no task is served by AgentServiceOptions.InProcess.
 type AgentService struct {
 	v1alpha1.UnimplementedAgentServiceServer
@@ -104,9 +111,29 @@ type sessionTask struct {
 	atespace string
 	// name is the task's name, and the name of its actor.
 	name string
+	// uid is the task's metadata.uid, which its usage is recorded under.
+	uid string
 	// sessionID is the session's ID in its canonical form, which is how the
 	// agent knows the session.
 	sessionID string
+	// owned says that CreateSession created the task for the session, so
+	// that DeleteSession deletes it. A task that CreateSessionRequest.task_name
+	// named stays when its session is deleted.
+	owned bool
+	// budgeted says that the task binds budgets.
+	budgeted bool
+}
+
+// sessionTaskOf returns task as the task of its spec.sessionId.
+func sessionTaskOf(task *v1alpha1.Task, owned bool) sessionTask {
+	return sessionTask{
+		atespace:  atespaceOrDefault(task.GetMetadata().GetAtespace()),
+		name:      task.GetMetadata().GetName(),
+		uid:       task.GetMetadata().GetUid(),
+		sessionID: task.GetSpec().GetSessionId(),
+		owned:     owned,
+		budgeted:  len(task.GetSpec().GetBudgets()) > 0,
+	}
 }
 
 // find returns the task of the session, and false when the session has none.
@@ -115,19 +142,30 @@ func (a *AgentService) find(ctx context.Context, atespace, sessionID string) (se
 	if err != nil {
 		return sessionTask{}, false, nil
 	}
-	t := sessionTask{atespace: atespaceOrDefault(atespace), name: SessionTaskPrefix + id.String(), sessionID: id.String()}
-	task, err := a.server.getStoredTask(ctx, t.atespace, t.name)
+	ns := atespaceOrDefault(atespace)
+	// The task that CreateSession created for the session. A task that
+	// someone else created under the name is not the session's.
+	task, err := a.server.getStoredTask(ctx, ns, SessionTaskPrefix+id.String())
+	if err == nil && task.GetSpec().GetSessionId() == id.String() {
+		return sessionTaskOf(task, true), true, nil
+	}
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return sessionTask{}, false, status.Errorf(codes.Internal, "getting the task of session %q: %v", id, err)
+	}
+	// The task that CreateSessionRequest.task_name named. Tasks may share a
+	// spec.sessionId without running an agent, so only a task in which a
+	// session was created counts.
+	task, err = a.server.store.FindTaskBySessionID(ctx, ns, id.String())
 	if errors.Is(err, store.ErrNotFound) {
 		return sessionTask{}, false, nil
 	}
 	if err != nil {
-		return sessionTask{}, false, status.Errorf(codes.Internal, "getting the task of session %q: %v", t.sessionID, err)
+		return sessionTask{}, false, status.Errorf(codes.Internal, "finding the task of session %q: %v", id, err)
 	}
-	// A task that someone else created under the name is not the session's.
-	if task.GetSpec().GetSessionId() != t.sessionID {
+	if !conditionTrue(task, v1alpha1.ConditionMeteringActive) {
 		return sessionTask{}, false, nil
 	}
-	return t, true, nil
+	return sessionTaskOf(task, false), true, nil
 }
 
 // actorState returns the state of the task's actor.
@@ -215,7 +253,16 @@ func (a *AgentService) waitForAgent(agentCtx context.Context, t sessionTask) err
 
 // CreateSession implements v1alpha1.AgentServiceServer.
 func (a *AgentService) CreateSession(ctx context.Context, req *v1alpha1.CreateSessionRequest) (*v1alpha1.Session, error) {
+	if errs := apivalidation.ValidateCreateSessionRequest(ctx, req); len(errs) > 0 {
+		return nil, status.Error(codes.InvalidArgument, errs.ToAggregate().Error())
+	}
+	if req.GetTaskName() != "" {
+		return a.createSessionInTask(ctx, req)
+	}
 	if a.opts.Image == "" {
+		if len(req.GetBudgets()) > 0 {
+			return nil, status.Error(codes.FailedPrecondition, "budgets: a session with budgets runs in a task, and ax-server has no default agent image; name a task that runs an agent in task_name")
+		}
 		return a.opts.InProcess.CreateSession(ctx, req)
 	}
 	id := uuid.New()
@@ -236,11 +283,12 @@ func (a *AgentService) CreateSession(ctx context.Context, req *v1alpha1.CreateSe
 		SessionId: t.sessionID,
 		Profile:   &v1alpha1.Profile{Image: a.opts.Image},
 		Commands:  []string{AgentCommand},
+		Budgets:   req.GetBudgets(),
 	}
 	if a.opts.Gateway != "" {
 		spec.Gateway = &v1alpha1.GatewayRef{Name: a.opts.Gateway}
 	}
-	_, err := a.server.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+	created, err := a.server.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
 		ApiVersion: v1alpha1.APIVersion,
 		Kind:       v1alpha1.KindTask,
 		Metadata:   &v1alpha1.ObjectMeta{Name: t.name, Atespace: t.atespace},
@@ -250,16 +298,34 @@ func (a *AgentService) CreateSession(ctx context.Context, req *v1alpha1.CreateSe
 		return nil, err
 	}
 
-	agentCtx, err := a.resume(ctx, t)
-	var sess *v1alpha1.Session
-	if err == nil {
-		sess, err = a.opts.Agents.CreateSession(agentCtx, &v1alpha1.CreateSessionRequest{Atespace: t.atespace, SessionId: t.sessionID})
-	}
+	t = sessionTaskOf(created, true)
+	sess, err := a.startSession(ctx, t)
 	if err != nil {
 		// A task without a session would only be in the way of a retry.
 		a.deleteTask(context.WithoutCancel(ctx), t)
 		return nil, err
 	}
+	return sess, nil
+}
+
+// startSession resumes the task of t unless it is running and creates the
+// session in its agent. When the task binds budgets, the agent's usage counts
+// against them from then on.
+func (a *AgentService) startSession(ctx context.Context, t sessionTask) (*v1alpha1.Session, error) {
+	// ResumeTask reports a task with budgets and no session as unmetered, so
+	// the session is recorded first.
+	if err := a.setMetered(ctx, t); err != nil {
+		return nil, err
+	}
+	agentCtx, err := a.resume(ctx, t)
+	if err != nil {
+		return nil, err
+	}
+	sess, err := a.opts.Agents.CreateSession(agentCtx, &v1alpha1.CreateSessionRequest{Atespace: t.atespace, SessionId: t.sessionID})
+	if err != nil {
+		return nil, err
+	}
+	a.watch(ctx, t)
 	return sess, nil
 }
 
@@ -273,7 +339,7 @@ func (a *AgentService) deleteTask(ctx context.Context, t sessionTask) {
 }
 
 // Send implements v1alpha1.AgentServiceServer. It resumes the session's task
-// when the task is not running.
+// when the task is not running, unless a Budget of the task is exhausted.
 func (a *AgentService) Send(ctx context.Context, req *v1alpha1.SendRequest) (*v1alpha1.Session, error) {
 	t, ok, err := a.find(ctx, req.GetAtespace(), req.GetSessionId())
 	if err != nil {
@@ -282,10 +348,14 @@ func (a *AgentService) Send(ctx context.Context, req *v1alpha1.SendRequest) (*v1
 	if !ok {
 		return a.opts.InProcess.Send(ctx, req)
 	}
+	if err := a.checkBudgets(ctx, "send an input to", t); err != nil {
+		return nil, err
+	}
 	agentCtx, err := a.resume(ctx, t)
 	if err != nil {
 		return nil, err
 	}
+	a.watch(ctx, t)
 	req.Atespace, req.SessionId = t.atespace, t.sessionID
 	return a.opts.Agents.Send(agentCtx, req)
 }
@@ -309,7 +379,8 @@ func (a *AgentService) GetSession(ctx context.Context, req *v1alpha1.GetSessionR
 
 // StreamEvents implements v1alpha1.AgentServiceServer. The stream of a
 // session in a task ends with FAILED_PRECONDITION when the task stops
-// running, for example because it is suspended.
+// running, for example because it is suspended or a Budget of it is
+// exhausted.
 func (a *AgentService) StreamEvents(req *v1alpha1.StreamEventsRequest, stream grpc.ServerStreamingServer[v1alpha1.Event]) error {
 	ctx := stream.Context()
 	t, ok, err := a.find(ctx, req.GetAtespace(), req.GetSessionId())
@@ -323,6 +394,7 @@ func (a *AgentService) StreamEvents(req *v1alpha1.StreamEventsRequest, stream gr
 	if err != nil {
 		return err
 	}
+	a.watch(ctx, t)
 	req.Atespace, req.SessionId = t.atespace, t.sessionID
 	events, err := a.opts.Agents.StreamEvents(agentCtx, req)
 	if err != nil {
@@ -346,16 +418,21 @@ func (a *AgentService) StreamEvents(req *v1alpha1.StreamEventsRequest, stream gr
 // agent ended the stream with err. A task that stops running takes the
 // streams of its agent with it. The error then says that the task is not
 // running, as it does for a new stream, rather than how the connection to the
-// agent broke.
+// agent broke. When an exhausted Budget is what suspended the task, the error
+// names the Budget.
 func (a *AgentService) streamEnded(ctx context.Context, t sessionTask, err error) error {
 	if ctx.Err() != nil {
 		// The caller ended the stream.
 		return err
 	}
-	if _, stopped := a.running(ctx, t); status.Code(stopped) == codes.FailedPrecondition {
-		return stopped
+	_, stopped := a.running(ctx, t)
+	if status.Code(stopped) != codes.FailedPrecondition {
+		return err
 	}
-	return err
+	if exhausted := a.checkBudgets(ctx, "continue the session in", t); exhausted != nil {
+		return exhausted
+	}
+	return stopped
 }
 
 // Cancel implements v1alpha1.AgentServiceServer.
@@ -401,16 +478,23 @@ func (a *AgentService) CompactSession(ctx context.Context, req *v1alpha1.Compact
 	if !ok {
 		return a.opts.InProcess.CompactSession(ctx, req)
 	}
+	// A compaction uses tokens, as an input does.
+	if err := a.checkBudgets(ctx, "compact the session in", t); err != nil {
+		return nil, err
+	}
 	agentCtx, err := a.running(ctx, t)
 	if err != nil {
 		return nil, err
 	}
+	a.watch(ctx, t)
 	req.Atespace, req.SessionId = t.atespace, t.sessionID
 	return a.opts.Agents.CompactSession(agentCtx, req)
 }
 
-// DeleteSession implements v1alpha1.AgentServiceServer. It deletes the
-// session's task, and with it the conversation.
+// DeleteSession implements v1alpha1.AgentServiceServer. It deletes the task
+// that CreateSession created for the session, and with it the conversation.
+// A task that CreateSessionRequest.task_name named stays: its agent closes
+// the session, which needs the task to be running.
 func (a *AgentService) DeleteSession(ctx context.Context, req *v1alpha1.DeleteSessionRequest) (*emptypb.Empty, error) {
 	t, ok, err := a.find(ctx, req.GetAtespace(), req.GetSessionId())
 	if err != nil {
@@ -418,6 +502,9 @@ func (a *AgentService) DeleteSession(ctx context.Context, req *v1alpha1.DeleteSe
 	}
 	if !ok {
 		return a.opts.InProcess.DeleteSession(ctx, req)
+	}
+	if !t.owned {
+		return a.deleteSessionInTask(ctx, t)
 	}
 	// A running agent closes the session first, which ends the streams of
 	// its events with SESSION_STATE_CLOSED. A task that is not running is

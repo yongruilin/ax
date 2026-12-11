@@ -17,6 +17,7 @@ package server_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -27,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/ax/internal/budget"
 	"github.com/google/ax/internal/controller"
 	"github.com/google/ax/internal/server"
 	"github.com/google/ax/internal/store/memory"
@@ -67,6 +69,11 @@ type fakeAgents struct {
 	// and ends it with the error that it receives, as the connection to an
 	// agent breaks.
 	streamBreaks chan error
+	// tokensPerInput, when set, makes every input use that many tokens and
+	// one tool call, which the agent reports in the events of its session.
+	tokensPerInput int64
+	// events are the events of each task's session, by <atespace>/<task>.
+	events map[string][]*v1alpha1.Event
 }
 
 // enter records a request and returns the task it is for.
@@ -124,6 +131,18 @@ func (f *fakeAgents) Send(ctx context.Context, req *v1alpha1.SendRequest) (*v1al
 	if err := f.session(target, req.GetSessionId()); err != nil {
 		return nil, err
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.tokensPerInput > 0 {
+		log := f.events[target]
+		inputID := fmt.Sprintf("input-%d", len(log)/2+1)
+		usage := &v1alpha1.Usage{TotalTokens: f.tokensPerInput}
+		log = append(log,
+			&v1alpha1.Event{Seq: int64(len(log) + 1), Type: &v1alpha1.Event_Usage{Usage: &v1alpha1.UsageEvent{InputId: inputID, Usage: usage, ToolCalls: 1}}},
+			&v1alpha1.Event{Seq: int64(len(log) + 2), Type: &v1alpha1.Event_State{State: &v1alpha1.SessionStateEvent{State: v1alpha1.SessionState_SESSION_STATE_IDLE, Usage: usage, InputId: inputID}}},
+		)
+		f.events[target] = log
+	}
 	return &v1alpha1.Session{Id: req.GetSessionId(), Atespace: req.GetAtespace(), State: v1alpha1.SessionState_SESSION_STATE_RUNNING}, nil
 }
 
@@ -139,7 +158,8 @@ func (f *fakeAgents) GetSession(ctx context.Context, req *v1alpha1.GetSessionReq
 }
 
 // StreamEvents sends the session's two events after since_seq and ends,
-// unless streamBreaks says how it ends.
+// unless streamBreaks says how it ends. With tokensPerInput it follows the
+// session's events until the stream is canceled or breaks, as an agent does.
 func (f *fakeAgents) StreamEvents(req *v1alpha1.StreamEventsRequest, stream grpc.ServerStreamingServer[v1alpha1.Event]) error {
 	target, err := f.enter(stream.Context(), "StreamEvents")
 	if err != nil {
@@ -148,15 +168,32 @@ func (f *fakeAgents) StreamEvents(req *v1alpha1.StreamEventsRequest, stream grpc
 	if err := f.session(target, req.GetSessionId()); err != nil {
 		return err
 	}
+	f.mu.Lock()
+	follow, breaks := f.tokensPerInput > 0, f.streamBreaks
+	f.mu.Unlock()
+	for sent := req.GetSinceSeq(); follow; {
+		f.mu.Lock()
+		log := f.events[target]
+		f.mu.Unlock()
+		for ; sent < int64(len(log)); sent++ {
+			if err := stream.Send(log[sent]); err != nil {
+				return err
+			}
+		}
+		select {
+		case err := <-breaks:
+			return err
+		case <-stream.Context().Done():
+			return status.FromContextError(stream.Context().Err()).Err()
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
 	for seq := req.GetSinceSeq() + 1; seq <= req.GetSinceSeq()+2; seq++ {
 		ev := &v1alpha1.Event{Seq: seq, Type: &v1alpha1.Event_Output{Output: &v1alpha1.OutputEvent{Text: "from " + target}}}
 		if err := stream.Send(ev); err != nil {
 			return err
 		}
 	}
-	f.mu.Lock()
-	breaks := f.streamBreaks
-	f.mu.Unlock()
 	if breaks == nil {
 		return nil
 	}
@@ -223,6 +260,7 @@ func (a *inProcessAgent) GetSession(_ context.Context, req *v1alpha1.GetSessionR
 type agentFixture struct {
 	sub       *substratetest.Server
 	srv       *server.Server
+	budgets   *budget.Controller
 	agents    *fakeAgents
 	inProcess *inProcessAgent
 	// client calls the AgentService over gRPC.
@@ -233,14 +271,7 @@ func newAgentFixture(t *testing.T, opts server.AgentServiceOptions) *agentFixtur
 	t.Helper()
 	f := &agentFixture{sub: substratetest.NewServer(t), inProcess: &inProcessAgent{}}
 
-	// The runner of every task accepts the task and reports it started.
-	runner := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	t.Cleanup(runner.Close)
-	tm := newTestTaskManager(f.sub)
-	tm.RouterURL = runner.URL
-	f.srv = server.NewServer(memory.NewStore(), tm)
-
-	f.agents = &fakeAgents{t: t, sub: f.sub, sessions: map[string]string{}}
+	f.agents = &fakeAgents{t: t, sub: f.sub, sessions: map[string]string{}, events: map[string][]*v1alpha1.Event{}}
 	router := grpc.NewServer()
 	v1alpha1.RegisterAgentServiceServer(router, f.agents)
 	actors, err := controller.DialActors("http://" + serveGRPC(t, router))
@@ -248,8 +279,22 @@ func newAgentFixture(t *testing.T, opts server.AgentServiceOptions) *agentFixtur
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = actors.Close() })
-
 	opts.Agents = v1alpha1.NewAgentServiceClient(actors)
+
+	// The runner of every task accepts the task and reports it started.
+	runner := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	t.Cleanup(runner.Close)
+	tm := newTestTaskManager(f.sub)
+	tm.RouterURL = runner.URL
+	st := memory.NewStore()
+	f.budgets = budget.NewController(st, nil, f.sub.Client(), budget.Options{
+		AgentDialer:         server.TaskAgentDialer(opts.Agents),
+		WatchInitialBackoff: 5 * time.Millisecond,
+		WatchMaxBackoff:     20 * time.Millisecond,
+	})
+	t.Cleanup(func() { _ = f.budgets.Shutdown(context.Background()) })
+	f.srv = server.NewServer(st, tm, server.Options{BudgetController: f.budgets})
+
 	opts.InProcess = f.inProcess
 	v1alpha1.RegisterAgentServiceServer(f.srv.GRPCServer(), server.NewAgentService(f.srv, opts))
 	conn, err := grpc.NewClient(serveGRPC(t, f.srv.GRPCServer()), grpc.WithTransportCredentials(insecure.NewCredentials()))

@@ -206,9 +206,12 @@ func (m *TaskManager) ensureSubstrateResources(ctx context.Context, task *v1alph
 		}
 	}
 
-	_, err = m.client.EnsureActorFromTag(ctx, atespace, actorName, templateAtespace, templateName, sourceTag)
+	actor, err := m.client.EnsureActorFromTag(ctx, atespace, actorName, templateAtespace, templateName, sourceTag)
 	if err != nil {
 		return fmt.Errorf("ensuring actor: %w", err)
+	}
+	if uid := actor.GetMetadata().GetUid(); uid != "" {
+		task.Status.ActorUid = uid
 	}
 
 	task.Status.AteTemplate = &v1alpha1.ObjectRef{

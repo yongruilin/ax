@@ -224,7 +224,7 @@ func startFakeAgentServer(t *testing.T, svc v1alpha1.AgentServiceServer) budget.
 		srv.Stop()
 		_ = lis.Close()
 	})
-	return func(ctx context.Context, _, _ string) (v1alpha1.AgentServiceClient, func(), error) {
+	return func(ctx context.Context, _, _ string) (budget.AgentEvents, func(), error) {
 		conn, err := grpc.NewClient(
 			"passthrough:///bufnet",
 			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
@@ -592,7 +592,7 @@ func TestEnsureWatchingTask_MidInputUsageCursorResumeAndFallback(t *testing.T) {
 
 	var dialCount atomic.Int32
 	baseDialer := startFakeAgentServer(t, fakeSvc)
-	countingDialer := func(dCtx context.Context, atespace, taskName string) (v1alpha1.AgentServiceClient, func(), error) {
+	countingDialer := func(dCtx context.Context, atespace, taskName string) (budget.AgentEvents, func(), error) {
 		dialCount.Add(1)
 		return baseDialer(dCtx, atespace, taskName)
 	}
@@ -714,7 +714,7 @@ func TestWatcher_NeverDialsSuspendedActorAndWakesBackoffImmediately(t *testing.T
 			},
 		}
 		baseDialer := startFakeAgentServer(t, extSvc)
-		dialer := func(dCtx context.Context, atespace, taskName string) (v1alpha1.AgentServiceClient, func(), error) {
+		dialer := func(dCtx context.Context, atespace, taskName string) (budget.AgentEvents, func(), error) {
 			switch taskName {
 			case "t-susp":
 				suspDials.Add(1)
