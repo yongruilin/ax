@@ -18,7 +18,7 @@
 // current kubeconfig context. It creates a session, and each message is sent
 // to that session; after each Send, it follows the
 // session with StreamEvents and prints the agent's text events until the
-// session is idle again.
+// input ends. It deletes the session when it exits.
 //
 // The default agent needs only the API key, in a Secret of the atespace:
 //
@@ -27,6 +27,12 @@
 //	go run ./examples/agent
 //
 // Type a message and press Enter; an empty line or EOF (Ctrl-D) quits.
+//
+// When ax-server has a default agent image (--default-agent-image), the
+// session's agent runs in a task named after the session, which the command
+// prints. The task shows in ax get tasks, and it can be suspended: the next
+// message resumes it. A message that the agent is processing when its task is
+// suspended is not processed further.
 package main
 
 import (
@@ -40,6 +46,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"time"
 
 	"github.com/google/ax/client"
 	"github.com/google/ax/pkg/apis/v1alpha1"
@@ -68,6 +75,16 @@ func main() {
 	if err != nil {
 		log.Fatalf("creating session: %v", err)
 	}
+	log.Printf("session %s", session.GetId())
+	// Deleting the session also deletes the task its agent may run in. The
+	// command may be exiting on an interrupt, which has canceled ctx.
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if _, err := agents.DeleteSession(ctx, &v1alpha1.DeleteSessionRequest{Atespace: *atespace, SessionId: session.GetId()}); err != nil {
+			log.Printf("deleting session %s: %v", session.GetId(), err)
+		}
+	}()
 	c := &chat{client: agents, atespace: *atespace, sessionID: session.GetId()}
 	in := bufio.NewScanner(os.Stdin)
 	for {
@@ -87,7 +104,7 @@ func main() {
 		}
 	}
 	if err := in.Err(); err != nil {
-		log.Fatal(err)
+		log.Printf("reading input: %v", err)
 	}
 }
 
@@ -113,7 +130,7 @@ func (c *chat) send(ctx context.Context, msg string) error {
 		return err
 	}
 
-	// Follow the session until it is idle again. The stream itself goes on
+	// Follow the session until the input ends. The stream itself goes on
 	// until the session is deleted, so stop it then.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -125,6 +142,12 @@ func (c *chat) send(ctx context.Context, msg string) error {
 	if err != nil {
 		return err
 	}
+	// The input's events start with the session becoming
+	// SESSION_STATE_RUNNING. Events before that are the rest of an earlier
+	// input that this command did not follow to its end, because the stream
+	// broke: the session's task was suspended, and the agent ended the input
+	// when the task resumed.
+	started := false
 	for {
 		ev, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
@@ -137,10 +160,22 @@ func (c *chat) send(ctx context.Context, msg string) error {
 		switch t := ev.GetType().(type) {
 		case *v1alpha1.Event_Output:
 			fmt.Print(t.Output.GetText())
+		case *v1alpha1.Event_ToolUse:
+			fmt.Printf("[%s %s]\n", t.ToolUse.GetTool(), t.ToolUse.GetText())
 		case *v1alpha1.Event_State:
-			if t.State.GetState() == v1alpha1.SessionState_SESSION_STATE_IDLE {
+			switch t.State.GetState() {
+			case v1alpha1.SessionState_SESSION_STATE_RUNNING:
+				started = true
+			case v1alpha1.SessionState_SESSION_STATE_IDLE:
 				fmt.Println()
-				if msg := t.State.GetError(); msg != "" {
+				msg := t.State.GetError()
+				if !started {
+					if msg != "" {
+						log.Printf("the previous input did not finish: %s", msg)
+					}
+					continue
+				}
+				if msg != "" {
 					return fmt.Errorf("input: %s", msg)
 				}
 				return nil

@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Stand-in for the Claude Code CLI, for E2E tests and demos of ax-uniharness.
+# It calls no model. It speaks the part of Claude Code's stream-json protocol
+# that ax-uniharness uses:
+#
+#   claude -p --output-format stream-json --verbose --input-format stream-json
+#          [--resume ID] ...
+#
+# It reads one user message per line on stdin and answers each with a tool
+# call, a text and a result that carries token usage. It counts the inputs of
+# the conversation in ./.mock-claude-turns, so the count goes on when the
+# sandbox is suspended and resumed. What an input uses depends on its text:
+#
+#   contains "summarize"   one model turn: 2500 tokens, 1 tool call
+#   contains "refactor"    two model turns, MOCK_CLAUDE_TURN_SLEEP (1.5s) apart,
+#                          then MOCK_CLAUDE_FINAL_SLEEP (3s) before the answer:
+#                          3000 tokens, 2 tool calls
+#   contains "forever"     one model turn that calls a tool, and no answer:
+#                          the input goes on until it is canceled or the
+#                          sandbox stops. 700 tokens, 1 tool call
+#   anything else          one model turn: 1200 tokens, 1 tool call
+#
+# The token counts include the cached tokens.
+
+set -euo pipefail
+
+trap 'exit 0' TERM INT
+
+SESSION_ID="mock-claude-session"
+TURN_SLEEP="${MOCK_CLAUDE_TURN_SLEEP:-1.5}"
+FINAL_SLEEP="${MOCK_CLAUDE_FINAL_SLEEP:-3}"
+TURNS_FILE=".mock-claude-turns"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --resume)
+      if [[ $# -ge 2 ]]; then
+        SESSION_ID="$2"
+        shift
+      fi
+      shift
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+# The ID is written into JSON below.
+SESSION_ID="${SESSION_ID//[\\\"]/}"
+
+# pause sleeps in the background so that the trap above runs at once.
+pause() {
+  [[ "$1" == "0" ]] && return 0
+  sleep "$1" &
+  wait $! 2>/dev/null || true
+}
+
+# prompt_of prints the text of the user message in $1, or nothing.
+prompt_of() {
+  jq -r 'select(.type == "user") | .message.content | if type == "string" then . else "" end' <<<"$1" 2>/dev/null || true
+}
+
+# assistant_tool prints an assistant message that calls a tool:
+# assistant_tool <message id> <tool call id> <tool> <input JSON> <usage JSON>
+assistant_tool() {
+  printf '{"type":"assistant","session_id":"%s","message":{"id":"%s","role":"assistant","content":[{"type":"tool_use","id":"%s","name":"%s","input":%s}],"usage":%s}}\n' \
+    "${SESSION_ID}" "$1" "$2" "$3" "$4" "$5"
+}
+
+# tool_result prints the result of a tool call: tool_result <tool call id>
+tool_result() {
+  printf '{"type":"user","session_id":"%s","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"%s","content":"ok"}]}}\n' \
+    "${SESSION_ID}" "$1"
+}
+
+# answer prints the assistant's text and the result that ends the input:
+# answer <message id> <text> <usage JSON>
+answer() {
+  local text
+  text="$(jq -Rn --arg t "$2" '$t')"
+  printf '{"type":"assistant","session_id":"%s","message":{"id":"%s","role":"assistant","content":[{"type":"text","text":%s}]}}\n' \
+    "${SESSION_ID}" "$1" "${text}"
+  printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s","result":%s,"usage":%s}\n' \
+    "${SESSION_ID}" "${text}" "$3"
+}
+
+started=""
+while IFS= read -r line; do
+  prompt="$(prompt_of "${line}")"
+  [[ -n "${prompt}" ]] || continue
+
+  if [[ -z "${started}" ]]; then
+    started=1
+    printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "${SESSION_ID}"
+  fi
+
+  if [[ "${prompt}" == "/compact" ]]; then
+    answer "msg_compact" "Conversation compacted." \
+      '{"input_tokens":100,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":50}'
+    continue
+  fi
+
+  turn=$(($(cat "${TURNS_FILE}" 2>/dev/null || echo 0) + 1))
+  echo "${turn}" >"${TURNS_FILE}"
+  id="t${turn}"
+
+  case "$(tr '[:upper:]' '[:lower:]' <<<"${prompt}")" in
+    *summarize*)
+      assistant_tool "msg_${id}_1" "call_${id}_1" "Read" '{"file_path":"README.md"}' \
+        '{"input_tokens":1000,"cache_read_input_tokens":800,"cache_creation_input_tokens":200,"output_tokens":500}'
+      tool_result "call_${id}_1"
+      answer "msg_${id}_2" "Input ${turn}: summarized README.md." \
+        '{"input_tokens":1000,"cache_read_input_tokens":800,"cache_creation_input_tokens":200,"output_tokens":500}'
+      ;;
+    *refactor*)
+      assistant_tool "msg_${id}_1" "call_${id}_1" "Grep" '{"pattern":"func Authenticate"}' \
+        '{"input_tokens":700,"cache_read_input_tokens":400,"cache_creation_input_tokens":100,"output_tokens":300}'
+      tool_result "call_${id}_1"
+      pause "${TURN_SLEEP}"
+      assistant_tool "msg_${id}_2" "call_${id}_2" "Edit" '{"file_path":"internal/auth/handler.go"}' \
+        '{"input_tokens":700,"cache_read_input_tokens":400,"cache_creation_input_tokens":100,"output_tokens":300}'
+      tool_result "call_${id}_2"
+      pause "${FINAL_SLEEP}"
+      answer "msg_${id}_3" "Input ${turn}: refactored internal/auth/handler.go." \
+        '{"input_tokens":1400,"cache_read_input_tokens":800,"cache_creation_input_tokens":200,"output_tokens":600}'
+      ;;
+    *forever*)
+      assistant_tool "msg_${id}_1" "call_${id}_1" "Bash" '{"command":"sleep infinity"}' \
+        '{"input_tokens":500,"cache_read_input_tokens":200,"cache_creation_input_tokens":0,"output_tokens":200}'
+      # A day, for any sleep: longer than a test or a demo runs.
+      pause 86400
+      ;;
+    *)
+      assistant_tool "msg_${id}_1" "call_${id}_1" "Bash" '{"command":"go test ./..."}' \
+        '{"input_tokens":600,"cache_read_input_tokens":300,"cache_creation_input_tokens":100,"output_tokens":200}'
+      tool_result "call_${id}_1"
+      answer "msg_${id}_2" "Input ${turn}: you said \"${prompt}\"." \
+        '{"input_tokens":600,"cache_read_input_tokens":300,"cache_creation_input_tokens":100,"output_tokens":200}'
+      ;;
+  esac
+done

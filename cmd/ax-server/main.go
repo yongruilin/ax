@@ -53,6 +53,8 @@ func main() {
 		substratePlaintext   bool
 		routerURL            string
 		runnerVolumeImage    string
+		defaultAgentImage    string
+		defaultAgentGateway  string
 	)
 
 	flag.StringVar(&listenAddr, "addr", ":8080", "HTTP listen address")
@@ -66,6 +68,8 @@ func main() {
 	flag.BoolVar(&substratePlaintext, "substrate-plaintext", false, "Use insecure plaintext gRPC connection to Substrate")
 	flag.StringVar(&routerURL, "router-url", "https://atenet-router.ate-system.svc.cluster.local:443", "Agent Substrate router (atenet-router) base URL, no trailing slash")
 	flag.StringVar(&runnerVolumeImage, "runner-volume-image", "", "Digest-pinned runner volume image (Dockerfile.runner-volume) to mount read-only into task containers and run the runner from (env: AX_RUNNER_VOLUME_IMAGE)")
+	flag.StringVar(&defaultAgentImage, "default-agent-image", "", "Digest-pinned image of the tasks that run the default agent, one task per AgentService session. It must have ax-uniharness (Dockerfile.uniharness) and an agent CLI. When empty, the default agent runs inside ax-server (env: AX_DEFAULT_AGENT_IMAGE)")
+	flag.StringVar(&defaultAgentGateway, "default-agent-gateway", "", "Name of the Gateway that the default agent's tasks bind, in the atespace of their session, to reach the agent's model. It applies with --default-agent-image (env: AX_DEFAULT_AGENT_GATEWAY)")
 	flag.Parse()
 
 	if envAddr := os.Getenv("ADDR"); envAddr != "" {
@@ -80,12 +84,22 @@ func main() {
 	if envImage := os.Getenv("AX_RUNNER_VOLUME_IMAGE"); envImage != "" {
 		runnerVolumeImage = envImage
 	}
+	if envImage := os.Getenv("AX_DEFAULT_AGENT_IMAGE"); envImage != "" {
+		defaultAgentImage = envImage
+	}
+	if envGateway := os.Getenv("AX_DEFAULT_AGENT_GATEWAY"); envGateway != "" {
+		defaultAgentGateway = envGateway
+	}
 
 	logger := slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	slog.SetDefault(logger)
 
 	if err := validateRunnerVolumeImage(runnerVolumeImage); err != nil {
 		slog.Error("invalid runner volume image", "error", err)
+		os.Exit(1)
+	}
+	if err := validateDefaultAgentImage(defaultAgentImage); err != nil {
+		slog.Error("invalid default agent image", "error", err)
 		os.Exit(1)
 	}
 	if err := validateRouterURL(routerURL); err != nil {
@@ -112,6 +126,8 @@ func main() {
 		"store", describeStore(storeURL),
 		"substrateEndpoint", substrateEndpoint,
 		"runnerVolumeImage", runnerVolumeImage,
+		"defaultAgentImage", defaultAgentImage,
+		"defaultAgentGateway", defaultAgentGateway,
 	)
 
 	openCtx, openCancel := context.WithTimeout(context.Background(), time.Minute)
@@ -152,13 +168,29 @@ func main() {
 		Locker:           backend,
 		WorkspaceManager: workspaces,
 	})
-	// TODO: Run the default agent in a Task instead of in-process inside ax-server.
-	agents, err := defaultagent.NewServer(backend)
+	// With a default agent image, each AgentService session runs the default
+	// agent in a task of its own and ax-server only forwards the session's
+	// requests. Without one, the default agent runs inside ax-server.
+	//
+	// TODO: Deploy a default agent image and its Gateway with ax local and
+	// ax install, and remove the default agent that runs inside ax-server.
+	inProcessAgent, err := defaultagent.NewServer(backend)
 	if err != nil {
 		slog.Error("initializing default agent", "error", err)
 		os.Exit(1)
 	}
-	v1alpha1.RegisterAgentServiceServer(srv.GRPCServer(), agents)
+	actors, err := controller.DialActors(routerURL, grpc.WithStatsHandler(telemetry.ClientStatsHandler()))
+	if err != nil {
+		slog.Error("connecting to the router", "error", err)
+		os.Exit(1)
+	}
+	defer actors.Close()
+	v1alpha1.RegisterAgentServiceServer(srv.GRPCServer(), server.NewAgentService(srv, server.AgentServiceOptions{
+		Image:     defaultAgentImage,
+		Gateway:   defaultAgentGateway,
+		Agents:    v1alpha1.NewAgentServiceClient(actors),
+		InProcess: inProcessAgent,
+	}))
 
 	httpServer := &http.Server{
 		Addr:    listenAddr,
@@ -207,6 +239,18 @@ func main() {
 // digest, which Substrate requires of image volumes, so it cannot be empty.
 // Failing at startup beats failing every task's template creation later.
 func validateRunnerVolumeImage(image string) error {
+	if _, err := name.NewDigest(image); err != nil {
+		return fmt.Errorf("%q must be pinned by digest (name@sha256:...): %w", image, err)
+	}
+	return nil
+}
+
+// validateDefaultAgentImage checks that the default agent image, when one is
+// set, is pinned by digest, as Substrate requires of a task's image.
+func validateDefaultAgentImage(image string) error {
+	if image == "" {
+		return nil
+	}
 	if _, err := name.NewDigest(image); err != nil {
 		return fmt.Errorf("%q must be pinned by digest (name@sha256:...): %w", image, err)
 	}

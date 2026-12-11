@@ -15,7 +15,12 @@
 // Package defaultagent is a minimal synchronous AgentService implementation
 // backed by the default Gemini model over the Interactions API (store=false).
 //
-// TODO: Run the default agent in a Task instead of in-process inside ax-server.
+// It runs inside ax-server and serves the sessions that have no task. When
+// ax-server has a default agent image, new sessions run in tasks instead (see
+// server.AgentService).
+//
+// TODO: Remove this package once ax local and ax install deploy a default
+// agent image.
 package defaultagent
 
 import (

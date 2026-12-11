@@ -82,7 +82,7 @@ k() {
 
 # render_manifest substitutes only the AX_* variables below so any other `$`
 # in the manifests is left untouched.
-MANIFEST_VARS=(AX_SYSTEM_NAMESPACE AX_WORKER_REPLICAS AX_SERVER_IMAGE AX_E2E_TASK_IMAGE AX_RUNNER_VOLUME_IMAGE)
+MANIFEST_VARS=(AX_SYSTEM_NAMESPACE AX_WORKER_REPLICAS AX_SERVER_IMAGE AX_E2E_TASK_IMAGE AX_RUNNER_VOLUME_IMAGE AX_DEFAULT_AGENT_IMAGE)
 render_manifest() {
   local manifest="${E2E_DIR}/manifests/$1"
   if command -v envsubst > /dev/null 2>&1; then
@@ -324,13 +324,14 @@ k -n "${AX_SYSTEM_NAMESPACE}" rollout status deployment/ax-workers --timeout=180
 
 # 4. Build AX binaries and images. ax-server and ax-runner run in the
 #    cluster (linux); the ax CLI runs on the host.
-log "Building ax (host), ax-server and ax-runner (linux/${GOARCH})..."
+log "Building ax (host), ax-server, ax-runner and ax-uniharness (linux/${GOARCH})..."
 (
   cd "${REPO_ROOT}"
   mkdir -p "bin/linux_${GOARCH}"
   CGO_ENABLED=0 go build -o "${TMP_DIR}/bin/ax" ./cmd/ax
   CGO_ENABLED=0 GOOS=linux GOARCH="${GOARCH}" go build -o "bin/linux_${GOARCH}/ax-server" ./cmd/ax-server
   CGO_ENABLED=0 GOOS=linux GOARCH="${GOARCH}" go build -o "bin/linux_${GOARCH}/ax-runner" ./cmd/ax-runner
+  CGO_ENABLED=0 GOOS=linux GOARCH="${GOARCH}" go build -o "bin/linux_${GOARCH}/ax-uniharness" ./cmd/ax-uniharness
 )
 
 log "Building and pushing images to ${REGISTRY_ADDR}..."
@@ -345,9 +346,15 @@ AX_E2E_TASK_IMAGE="$(build_and_push "${REGISTRY_ADDR}/ax-runner:e2e" \
 # built here rather than one baked into their image.
 AX_RUNNER_VOLUME_IMAGE="$(build_and_push "${REGISTRY_ADDR}/ax-runner-volume:e2e" \
   --build-arg TARGETARCH="${GOARCH}" -f "${REPO_ROOT}/Dockerfile.runner-volume")"
-export AX_SERVER_IMAGE AX_E2E_TASK_IMAGE AX_RUNNER_VOLUME_IMAGE
-printf '  AX_SERVER_IMAGE=%s\n  AX_E2E_TASK_IMAGE=%s\n  AX_RUNNER_VOLUME_IMAGE=%s\n' \
-  "${AX_SERVER_IMAGE}" "${AX_E2E_TASK_IMAGE}" "${AX_RUNNER_VOLUME_IMAGE}"
+# The default agent of the E2E ax-server runs in tasks. Its image extends the
+# ax-uniharness image with a stand-in for an agent CLI.
+docker build -q -t "${REGISTRY_ADDR}/ax-uniharness:base" \
+  --build-arg TARGETARCH="${GOARCH}" -f "${REPO_ROOT}/Dockerfile.uniharness" "${REPO_ROOT}" > /dev/null
+AX_DEFAULT_AGENT_IMAGE="$(build_and_push "${REGISTRY_ADDR}/ax-uniharness:e2e" \
+  --build-arg BASE_IMAGE="${REGISTRY_ADDR}/ax-uniharness:base" -f "${E2E_DIR}/Dockerfile.uniharness.e2e")"
+export AX_SERVER_IMAGE AX_E2E_TASK_IMAGE AX_RUNNER_VOLUME_IMAGE AX_DEFAULT_AGENT_IMAGE
+printf '  AX_SERVER_IMAGE=%s\n  AX_E2E_TASK_IMAGE=%s\n  AX_RUNNER_VOLUME_IMAGE=%s\n  AX_DEFAULT_AGENT_IMAGE=%s\n' \
+  "${AX_SERVER_IMAGE}" "${AX_E2E_TASK_IMAGE}" "${AX_RUNNER_VOLUME_IMAGE}" "${AX_DEFAULT_AGENT_IMAGE}"
 
 # 5. Deploy Postgres and ax-server. Delete existing workloads and Postgres's
 #    volume first so every run starts from an empty database.

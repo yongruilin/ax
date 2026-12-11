@@ -59,7 +59,7 @@ func actorRequest(ctx context.Context, client *http.Client, routerURL, atespace,
 	if len(body) > 0 {
 		req.Header.Set("Content-Type", "application/yaml")
 	}
-	req.Header.Set("ate-target-actor", atespace+"/"+actor)
+	req.Header.Set(targetActorHeader, atespace+"/"+actor)
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, "", err

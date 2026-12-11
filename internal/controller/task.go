@@ -108,6 +108,17 @@ func (m *TaskManager) Client() *substrate.Client {
 
 func newProbeHTTPClient() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = routerTLSConfig()
+	return &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: transport,
+	}
+}
+
+// routerTLSConfig returns the TLS configuration for connections to
+// atenet-router: it verifies the router against the cluster's service DNS CA
+// and presents the pod's identity certificate.
+func routerTLSConfig() *tls.Config {
 	tlsCfg := &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		ServerName: defaultRouterServerName,
@@ -125,11 +136,7 @@ func newProbeHTTPClient() *http.Client {
 			tlsCfg.RootCAs = pool
 		}
 	}
-	transport.TLSClientConfig = tlsCfg
-	return &http.Client{
-		Timeout:   2 * time.Second,
-		Transport: transport,
-	}
+	return tlsCfg
 }
 
 // ensureSubstrateResources resolves the effective Profile and makes sure the

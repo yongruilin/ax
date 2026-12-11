@@ -35,6 +35,22 @@ func TestValidateRunnerVolumeImage(t *testing.T) {
 	}
 }
 
+func TestValidateDefaultAgentImage(t *testing.T) {
+	for _, tt := range []struct {
+		image   string
+		wantErr bool
+	}{
+		// No image: the default agent runs inside ax-server.
+		{image: ""},
+		{image: "ghcr.io/google/ax/ax-uniharness@sha256:" + strings.Repeat("a", 64)},
+		{image: "ghcr.io/google/ax/ax-uniharness:latest", wantErr: true},
+	} {
+		if err := validateDefaultAgentImage(tt.image); (err != nil) != tt.wantErr {
+			t.Errorf("validateDefaultAgentImage(%q) = %v, want error: %v", tt.image, err, tt.wantErr)
+		}
+	}
+}
+
 func TestValidateRouterURL(t *testing.T) {
 	for _, tt := range []struct {
 		routerURL string

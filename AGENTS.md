@@ -9,14 +9,15 @@ CLI. Read `DESIGN.md` before touching the task manager or server.
 
 ```
 cmd/ax                  CLI
-cmd/ax-server           Control plane (gRPC API: AX, and AgentService from internal/defaultagent; task actor lifecycle)
+cmd/ax-server           Control plane (gRPC API: AX and AgentService; task actor lifecycle)
 cmd/ax-runner, runner/  PID 1 in the sandbox: sets up the Workspace, supervises the agent
+cmd/ax-uniharness, internal/uniharness  AgentService for an agent CLI, as the command of a session's task
 client/                 Public Go client (alpha)
 pkg/apis/v1alpha1       API: *.proto (source) -> *.pb.go (generated), types.go (YAML codec)
 internal/apivalidation  Server-side manifest admission
 internal/controller     Task and workspace lifecycle on Substrate
-internal/defaultagent   Built-in agent: serves AgentService on the Gemini Interactions API
-internal/server         gRPC handlers
+internal/defaultagent   Built-in agent: serves AgentService on the Gemini Interactions API, inside ax-server
+internal/server         gRPC handlers; AgentService runs a session's agent in a task (docs/agents.md)
 internal/store          memory + postgres backends
 internal/substrate      The only client of the Substrate Control API
 internal/install        ax local / ax install: Kind cluster, Substrate bootstrap
